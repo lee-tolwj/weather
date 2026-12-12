@@ -1,0 +1,204 @@
+"""ECMWF·GFS 원본(GRIB2)을 받아 지도 이미지로 만듭니다."""
+import json, math, os, tempfile, time, urllib.parse, urllib.request
+from datetime import datetime, timedelta, timezone
+import numpy as np
+from PIL import Image, ImageDraw
+
+OUT = "site"
+HOURS = 120
+NOW = datetime.now(timezone.utc)
+REGIONS = {"w": (-80, 80, -180, 180, 2048),   # 전 세계
+           "a": (15, 55, 100, 160, 1800)}     # 동아시아(고해상도)
+CITIES = [("서울",37.57,126.98),("부산",35.18,129.08),("제주",33.5,126.53),("평양",39.03,125.75),
+          ("베이징",39.9,116.4),("상하이",31.23,121.47),("타이베이",25.03,121.56),("도쿄",35.68,139.69),
+          ("오사카",34.69,135.5),("삿포로",43.06,141.35),("블라디보스토크",43.12,131.89),("방콕",13.75,100.5),
+          ("런던",51.51,-0.13),("뉴욕",40.71,-74.01),("시드니",-33.87,151.21)]
+LEVELS = [0.1, 1, 3, 7, 10, 20, 30, 50]
+RAIN = [(70,160,235),(20,100,235),(0,190,170),(40,200,40),(235,220,0),(235,40,30),(200,0,170),(255,230,255)]
+SNOW = [(215,215,250),(180,175,245),(150,135,235),(125,100,225),(105,70,205),(90,50,180),(70,30,150),(50,20,120)]
+
+
+def read_grib(path):
+    """{이름: 값} 으로 읽고, 북→남 / 서경180→동 순서의 격자로 맞춥니다."""
+    import eccodes as ec
+    out = {}
+    with open(path, "rb") as f:
+        while True:
+            g = ec.codes_grib_new_from_file(f)
+            if g is None:
+                return out
+            name = ec.codes_get(g, "shortName")
+            kind = ec.codes_get(g, "stepType")
+            ni, nj = ec.codes_get(g, "Ni"), ec.codes_get(g, "Nj")
+            a = ec.codes_get_values(g).reshape(nj, ni).astype("float32")
+            if ec.codes_get(g, "jScansPositively"):
+                a = a[::-1]
+            lon0 = ec.codes_get(g, "longitudeOfFirstGridPointInDegrees")
+            first = int(round(((-180 - lon0) % 360) / (360 / ni)))
+            a = np.roll(a, -first, axis=1)
+            units = ec.codes_get(g, "units")
+            ec.codes_release(g)
+            if name == "tp" and units == "m":
+                a = a * 1000
+            # 같은 변수가 순간값·평균값 두 가지면 순간값을 사용
+            if name not in out or kind == "instant":
+                out[name] = a
+
+
+def sample(a, lats, lons):
+    """격자값을 원하는 위도·경도로 보간"""
+    nj, ni = a.shape
+    y = np.clip((90 - lats) / 180 * (nj - 1), 0, nj - 1.001)
+    x = ((lons + 180) % 360) / 360 * ni
+    j, i = y.astype(int), x.astype(int) % ni
+    fy, fx = (y - j)[:, None], (x - np.floor(x))[None, :]
+    i2 = (i + 1) % ni
+    top = a[j][:, i] * (1 - fx) + a[j][:, i2] * fx
+    bot = a[j + 1][:, i] * (1 - fx) + a[j + 1][:, i2] * fx
+    return top * (1 - fy) + bot * fy
+
+
+def render(rain, snow, cape, region, path):
+    s, n, w, e, width = REGIONS[region]
+    merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+    top, bottom = merc(n), merc(s)
+    height = int(width * (top - bottom) / math.radians(e - w))
+    ys = top + (bottom - top) * (np.arange(height) + 0.5) / height
+    lats = np.degrees(2 * np.arctan(np.exp(ys)) - math.pi / 2)
+    lons = w + (e - w) * (np.arange(width) + 0.5) / width
+    v = sample(rain, lats, lons)
+    is_snow = sample(snow, lats, lons) > 0.5
+    img = np.zeros((height, width, 4), dtype=np.uint8)
+    for c in range(3):
+        img[..., c] = np.where(is_snow, np.interp(v, LEVELS, [p[c] for p in SNOW]),
+                               np.interp(v, LEVELS, [p[c] for p in RAIN]))
+    img[..., 3] = np.where(v >= 0.1, np.clip(150 + v * 50, 0, 225), 0)
+    pic = Image.fromarray(img, "RGBA")
+    if cape is not None:   # 번개 표시: 불안정도가 크고 비가 오는 곳
+        storm = (sample(cape, lats, lons) >= 800) & (v >= 1)
+        draw = ImageDraw.Draw(pic)
+        step = 28
+        for row, y in enumerate(range(step // 2, height, step)):
+            for x in range(step // 2 + (row % 2) * step // 2, width, step):
+                if storm[y, x]:
+                    bolt = [(x+2,y-9),(x-5,y+1),(x-1,y+1),(x-3,y+9),(x+5,y-2),(x+1,y-2)]
+                    draw.polygon(bolt, fill=(255,235,40,255), outline=(60,50,0,255))
+    pic.quantize(255, method=Image.Quantize.FASTOCTREE).save(path, optimize=True)
+
+
+def save_frame(model, key, when, rain, snow, cape, u, v, t2):
+    folder = f"{OUT}/data/{model['name']}"
+    os.makedirs(folder, exist_ok=True)
+    for region in REGIONS:
+        render(rain, snow, cape, region, f"{folder}/{key}_{region}.png")
+    with open(f"{folder}/{key}_wind.json", "w") as f:   # 2.5도 간격 바람
+        json.dump({"u": np.rint(u[::10, ::10]).astype(int).tolist(),
+                   "v": np.rint(v[::10, ::10]).astype(int).tolist()}, f, separators=(",", ":"))
+    for (name, lat, lon), series in zip(CITIES, model["temps"]):
+        value = sample(t2, np.array([lat]), np.array([lon]))[0, 0]
+        series.append(round(float(value) - 273.15))
+    model["frames"].append({"t": int(when.timestamp() * 1000), "id": key})
+
+
+def new_model(name):
+    return {"name": name, "frames": [], "temps": [[] for _ in CITIES]}
+
+
+# ---------- GFS (NOAA NOMADS, 1시간 간격) ----------
+def gfs_download(run, step, path):
+    query = {"dir": f"/gfs.{run:%Y%m%d}/{run:%H}/atmos",
+             "file": f"gfs.t{run:%H}z.pgrb2.0p25.f{step:03d}",
+             "var_PRATE": "on", "var_CSNOW": "on", "var_CAPE": "on", "var_UGRD": "on",
+             "var_VGRD": "on", "var_TMP": "on", "lev_surface": "on",
+             "lev_10_m_above_ground": "on", "lev_2_m_above_ground": "on"}
+    url = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?" + urllib.parse.urlencode(query)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                body = r.read()
+            if not body.startswith(b"GRIB"):
+                raise IOError("GRIB 파일이 아닙니다")
+            with open(path, "wb") as f:
+                f.write(body)
+            time.sleep(1)
+            return
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(15)
+
+
+def build_gfs(tmp):
+    base = NOW.replace(hour=NOW.hour // 6 * 6, minute=0, second=0, microsecond=0)
+    path = f"{tmp}/gfs.grib2"
+    for back in range(5):   # 가장 최근에 끝까지 올라온 예보 찾기
+        run = base - timedelta(hours=6 * back)
+        offset = int((NOW - run).total_seconds() // 3600)
+        try:
+            gfs_download(run, offset + HOURS, path)
+            break
+        except Exception as error:
+            print("GFS", run, "아직 없음:", error)
+    else:
+        raise RuntimeError("GFS 자료를 찾지 못했습니다")
+    model = new_model("gfs")
+    for step in range(offset, offset + HOURS + 1):
+        gfs_download(run, step, path)
+        d = read_grib(path)
+        save_frame(model, f"{step:03d}", run + timedelta(hours=step), d["prate"] * 3600,
+                   d["csnow"], d["cape"], d["10u"], d["10v"], d["2t"])
+        print("GFS", step)
+    model["run"] = f"{run:%m/%d %H}UTC"
+    return model
+
+
+# ---------- ECMWF (Open Data, 3시간 간격) ----------
+def build_ecmwf(tmp):
+    from ecmwf.opendata import Client
+    client = Client(source="aws")
+    run = client.latest(type="fc", step=144, param="tp").replace(tzinfo=timezone.utc)
+    offset = int((NOW - run).total_seconds() // 3600)
+    steps = [s for s in range(0, 145, 3) if offset - 3 <= s <= offset + HOURS]
+
+    def fetch(step, params):
+        path = f"{tmp}/ec.grib2"
+        client.retrieve(date=run.strftime("%Y%m%d"), time=run.hour, type="fc",
+                        step=step, param=params, target=path)
+        return read_grib(path)
+
+    model = new_model("ecmwf")
+    before = fetch(steps[0] - 3, ["tp"])["tp"] if steps[0] else None
+    for step in steps:
+        d = fetch(step, ["tp", "10u", "10v", "2t", "ptype"])
+        rain = np.zeros_like(d["tp"]) if before is None else np.maximum(d["tp"] - before, 0) / 3
+        before = d["tp"]
+        try:
+            cape = fetch(step, ["mucape"])["mucape"]
+        except Exception as error:
+            print("ECMWF CAPE 없음:", error)
+            cape = None
+        snow = np.isin(np.rint(d["ptype"]), [5, 6]).astype("float32")
+        save_frame(model, f"{step:03d}", run + timedelta(hours=step), rain, snow, cape,
+                   d["10u"], d["10v"], d["2t"])
+        print("ECMWF", step)
+    model["run"] = f"{run:%m/%d %H}UTC"
+    return model
+
+
+def main():
+    models = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, build in (("ecmwf", build_ecmwf), ("gfs", build_gfs)):
+            try:
+                models[name] = build(tmp)
+            except Exception as error:
+                print(name, "실패:", repr(error))
+    if len(models) < 2:   # 하나라도 실패하면 이전 화면을 그대로 둠
+        raise SystemExit("일부 모델을 만들지 못했습니다")
+    with open(f"{OUT}/data/meta.json", "w", encoding="utf-8") as f:
+        json.dump({"made": int(NOW.timestamp() * 1000), "cities": CITIES, "models": models},
+                  f, ensure_ascii=False)
+
+
+if __name__ == "__main__":
+    main()
