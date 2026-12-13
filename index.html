@@ -134,6 +134,7 @@ function drawCities(){
 // + 위치의 예보
 let spot = null, spotError = "", spotRequest = 0, spotTimer = null;
 const spots = {};
+const FRESH = 30*60*1000;   // 지점 정보를 다시 받기까지의 시간
 const DIR = ["북","북동","동","남동","남","남서","서","북서"];
 const num = (v,d,unit) => v == null ? "-" : v.toFixed(d) + unit;
 function showSpot(){
