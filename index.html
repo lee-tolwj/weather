@@ -12,7 +12,7 @@
   #wrap{position:relative;flex:1;min-height:0}
   #map,#wind{position:absolute;inset:0;width:100%;height:100%}
   #map{background:#cfe3ee}
-  .leaflet-tile-pane{filter:saturate(.7) brightness(1.05)}
+  .leaflet-tile-pane{filter:saturate(.7) brightness(var(--bright,.78))}
   #wind{pointer-events:none;z-index:450}
   #top{position:absolute;top:8px;left:8px;z-index:1000;display:flex;gap:6px;flex-wrap:wrap;right:8px}
   button{font-size:14px;padding:7px 12px;border:0;border-radius:18px;background:#fff;color:#123;box-shadow:0 1px 4px rgba(0,0,0,.3)}
@@ -45,7 +45,7 @@
   #colors button.on{outline:3px solid #2979ff}
   #defaults{background:#eef2f7}
   body.dark #map{background:#101f38}
-  body.dark .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) saturate(.45) brightness(.7)}
+  body.dark .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) saturate(.45) brightness(calc(var(--bright,.78) * .9))}
   body.dark .city{color:#fff;text-shadow:0 0 3px #000,0 0 3px #000,0 0 3px #000}
   body.dark #status{color:#fff;text-shadow:0 0 4px #000,0 0 4px #000}
 </style>
@@ -64,6 +64,7 @@
     <button id="arrowBtn">화면 설정</button>
     <div id="status">불러오는 중...</div>
     <div id="panel" hidden>
+      <label>지도 밝기 <input type="range" id="bright" min="0.4" max="1.1" step="0.02"></label>
       <label><input type="checkbox" id="dark"> 어두운 남색 바탕</label>
       <label><input type="checkbox" id="on"> 바람 보기</label>
       <label><input type="checkbox" id="flow"> 바람을 흐름선으로 (끄면 화살표)</label>
@@ -215,13 +216,15 @@ const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => 
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
 // 화살표 설정 (폰에 저장)
-const DEFAULTS = {dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const DEFAULTS = {bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
 const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
 let opt = {...DEFAULTS};
 try{ Object.assign(opt, JSON.parse(localStorage.getItem("arrows"))); }catch(e){}
 function showOptions(){
   for(const k of ["on","dark","flow"]) $(k).checked = opt[k];
   document.body.classList.toggle("dark", opt.dark);
+  document.body.style.setProperty("--bright", opt.bright);
+  $("bright").value = opt.bright;
   for(const k of ["count","size","width","speed"]) $(k).value = opt[k];
   document.querySelectorAll("#colors button").forEach(b => b.classList.toggle("on", b.dataset.c === opt.color));
 }
@@ -232,6 +235,7 @@ function saveOptions(){
 $("colors").innerHTML = COLORS.map(c => `<button data-c="${c}" style="background:${c}" aria-label="색 ${c}"></button>`).join("");
 $("colors").onclick = e => { if(e.target.dataset.c){ opt.color = e.target.dataset.c; saveOptions(); } };
 $("on").onchange = e => { opt.on = e.target.checked; saveOptions(); };
+$("bright").oninput = e => { opt.bright = +e.target.value; saveOptions(); };
 $("flow").onchange = e => { opt.flow = e.target.checked; saveOptions(); };
 // 바탕이 바뀌면 잘 보이는 바람 색으로 함께 바꿈
 $("dark").onchange = e => { opt.dark = e.target.checked; opt.color = opt.dark ? "#ffffff" : "#111111"; saveOptions(); };
