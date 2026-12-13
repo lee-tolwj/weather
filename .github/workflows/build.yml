@@ -11,21 +11,37 @@ permissions:
   id-token: write
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 60
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - id: maps
+        uses: actions/cache/restore@v4
+        with:
+          path: site/data
+          key: maps-${{ hashFiles('build.py') }}-${{ github.run_id }}
+          restore-keys: maps-${{ hashFiles('build.py') }}-
+      - if: github.event_name != 'push' || steps.maps.outputs.cache-matched-key == ''
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install numpy pillow eccodes ecmwf-opendata
-      - run: mkdir -p site && cp index.html site/ && python build.py
+      - if: github.event_name != 'push' || steps.maps.outputs.cache-matched-key == ''
+        run: |
+          pip install numpy pillow eccodes ecmwf-opendata
+          rm -rf site/data
+          python build.py
+      - if: github.event_name != 'push' || steps.maps.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: site/data
+          key: maps-${{ hashFiles('build.py') }}-${{ github.run_id }}
+      - run: mkdir -p site && cp index.html site/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
