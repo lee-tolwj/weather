@@ -177,6 +177,59 @@ const spots = {};
 const FRESH = 30*60*1000;   // 지점 정보를 다시 받기까지의 시간
 const DIR = ["북","북동","동","남동","남","남서","서","북서"];
 const num = (v,d,unit) => v == null ? "-" : v.toFixed(d) + unit;
+// 지도 이미지의 + 위치 색을 읽어 mm/h 값으로 바꿈
+const LEVELS = [0.1,1,3,7,10,20,30,50];
+const RAIN = [[70,160,235],[20,100,235],[0,190,170],[40,200,40],[235,220,0],[235,40,30],[200,0,170],[255,230,255]];
+const SNOW = [[215,215,250],[180,175,245],[150,135,235],[125,100,225],[105,70,205],[90,50,180],[70,30,150],[50,20,120]];
+const images = {};
+function loadImage(url){
+  if(!images[url]) images[url] = new Promise((ok,fail) => {
+    const img = new Image();
+    img.onload = () => ok(img); img.onerror = () => { delete images[url]; fail(); };
+    img.src = url;
+  });
+  const keys = Object.keys(images); if(keys.length > 6) delete images[keys[0]];
+  return images[url];
+}
+const picker = document.createElement("canvas"); picker.width = picker.height = 15;
+const pctx = picker.getContext("2d", {willReadFrequently:true});
+const mercY = lat => Math.log(Math.tan(Math.PI/4 + lat*Math.PI/360));
+function toRate(r,g,b){
+  let best = 0, gap = 1e9;
+  for(const ramp of [RAIN,SNOW]) for(let n=0;n<LEVELS.length-1;n++) for(let f=0;f<=1;f+=0.05){
+    const d = [r,g,b].reduce((sum,c,k) => sum + (ramp[n][k]+(ramp[n+1][k]-ramp[n][k])*f-c)**2, 0);
+    if(d < gap){ gap = d; best = LEVELS[n]+(LEVELS[n+1]-LEVELS[n])*f; }
+  }
+  return best;
+}
+async function pixelRate(url,area,lat,lng){
+  const img = await loadImage(url), [[s,w],[n,e]] = area;
+  const lon = ((lng+180)%360+360)%360-180;
+  const x = (lon-w)/(e-w)*img.width, y = (mercY(n)-mercY(lat))/(mercY(n)-mercY(s))*img.height;
+  pctx.clearRect(0,0,15,15); pctx.drawImage(img, Math.floor(x)-7, Math.floor(y)-7, 15, 15, 0, 0, 15, 15);
+  const d = pctx.getImageData(0,0,15,15).data;
+  // 가운데에서 가까운 점부터 확인 (번개 그림은 불투명해서 건너뜀)
+  const order = [...Array(225).keys()].sort((a,b) => Math.hypot(a%15-7,(a/15|0)-7) - Math.hypot(b%15-7,(b/15|0)-7));
+  for(const i of order){
+    const [r,g,b,a] = d.slice(i*4,i*4+4);
+    if(a > 232) continue;
+    return a < 40 ? 0 : toRate(r,g,b);
+  }
+  return 0;
+}
+let mapRead = 0;
+async function readMap(){
+  const id = ++mapRead, box = $("mapval");
+  if(!box || !meta) return;
+  const c = map.getCenter(), {i,j,mix} = around();
+  const reg = region(), area = AREAS[reg];
+  try{
+    const a = await pixelRate(src(i,reg),area,c.lat,c.lng), b = mix ? await pixelRate(src(j,reg),area,c.lat,c.lng) : a;
+    if(id !== mapRead) return;
+    const v = a+(b-a)*mix;
+    box.textContent = `지도 색 값 약 ${v.toFixed(1)} mm/h` + (model === "ecmwf" ? " (3시간 평균)" : "");
+  }catch(e){ box.textContent = ""; }
+}
 function showSpot(){
   if(!meta) return;
   const s = spot;
@@ -186,9 +239,11 @@ function showSpot(){
   const c = h.weather_code[i], deg = h.wind_direction_10m[i];
   const sky = c >= 95 ? "⛈️ 뇌우" : h.snowfall[i] > 0 ? "❄️ 눈" : h.precipitation[i] >= 0.1 ? "🌧️ 비" : c >= 45 && c <= 48 ? "🌫️ 안개" : c === 3 ? "☁️ 흐림" : c >= 1 ? "🌤️ 구름 조금" : c === 0 ? "☀️ 맑음" : "🌂 비 없음";
   $("info").innerHTML = `<b>${sky} · ${num(h.precipitation[i],1," mm/h")}</b><br>`
+    + `<div id="mapval"></div>`
     + `지난 3시간 합계 ${i >= 2 ? num(h.precipitation[i]+h.precipitation[i-1]+h.precipitation[i-2],1," mm") : "-"}<br>`
     + `기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")} · 눈 ${num(h.snowfall[i],1," cm")}<br>`
     + `바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")} · 위도 ${s.lat}, 경도 ${s.lon}`;
+  readMap();
 }
 async function loadSpot(){
   const id = ++spotRequest, m = model, c = map.getCenter();
