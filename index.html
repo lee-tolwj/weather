@@ -52,6 +52,20 @@
   .leaflet-overlay-pane{mix-blend-mode:multiply}
   body.dark .leaflet-overlay-pane{mix-blend-mode:screen}
   .leaflet-overlay-pane{opacity:var(--rain,.8)}
+  /* 글자 크기 조절 */
+  button{font-size:calc(14px * var(--fs,1.25))}
+  #status{font-size:calc(11px * var(--fs,1.25))}
+  #info{font-size:calc(13px * var(--fs,1.25));max-height:62%;overflow:hidden;line-height:1.45}
+  #panel label{white-space:normal}
+  #info b{font-size:calc(20px * var(--fs,1.25))}
+  #panel{font-size:calc(14px * var(--fs,1.25));max-height:60vh;overflow-y:auto}
+  #now{font-size:calc(16px * var(--fs,1.25))}
+  #strip{height:calc(56px * var(--fs,1.25))}
+  .day{font-size:calc(14px * var(--fs,1.25))}
+  .tick{font-size:calc(11px * var(--fs,1.25))}
+  #play{font-size:calc(20px * var(--fs,1.25))}
+  #legend{font-size:calc(12px * var(--fs,1.25))}
+  .city{font-size:calc(12px * var(--fs,1.25))}
 </style>
 </head>
 <body>
@@ -68,6 +82,7 @@
     <button id="arrowBtn">화면 설정</button>
     <div id="status">불러오는 중...</div>
     <div id="panel" hidden>
+      <label>글자 크기 <input type="range" id="font" min="1" max="1.8" step="0.05"></label>
       <label>비 진하기 <input type="range" id="rainAlpha" min="0.2" max="1" step="0.05"></label>
       <label><input type="checkbox" id="big"> 지명 글씨 크게</label>
       <label>지도 밝기 <input type="range" id="bright" min="0.4" max="1.1" step="0.02"></label>
@@ -287,7 +302,7 @@ const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => 
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
 // 화살표 설정 (폰에 저장)
-const DEFAULTS = {rain:0.8, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const DEFAULTS = {font:1.25, rain:0.8, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
 const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
 let opt = {...DEFAULTS};
 try{ Object.assign(opt, JSON.parse(localStorage.getItem("arrows"))); }catch(e){}
@@ -303,6 +318,8 @@ function showOptions(){
   for(const k of ["on","dark","flow"]) $(k).checked = opt[k];
   document.body.classList.toggle("dark", opt.dark);
   $("rainAlpha").value = opt.rain;
+  $("font").value = opt.font;
+  document.body.style.setProperty("--fs", opt.font);
   $("big").checked = opt.big;
   setTiles(opt.big);
   applyView();
@@ -318,6 +335,7 @@ $("colors").innerHTML = COLORS.map(c => `<button data-c="${c}" style="background
 $("colors").onclick = e => { if(e.target.dataset.c){ opt.color = e.target.dataset.c; saveOptions(); } };
 $("on").onchange = e => { opt.on = e.target.checked; saveOptions(); };
 $("bright").oninput = e => { opt.bright = +e.target.value; saveOptions(); };
+$("font").oninput = e => { opt.font = +e.target.value; saveOptions(); };
 $("rainAlpha").oninput = e => { opt.rain = +e.target.value; saveOptions(); };
 $("big").onchange = e => { opt.big = e.target.checked; saveOptions(); };
 $("flow").onchange = e => { opt.flow = e.target.checked; saveOptions(); };
