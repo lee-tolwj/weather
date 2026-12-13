@@ -1,8 +1,12 @@
 """ECMWF·GFS 원본(GRIB2)을 받아 지도 이미지로 만듭니다."""
-import json, math, os, tempfile, time, urllib.parse, urllib.request
+import functools, json, math, os, tempfile, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
+from concurrent.futures import ProcessPoolExecutor
 from PIL import Image, ImageDraw
+
+# 진행 상황이 로그에 바로 보이게 함
+print = functools.partial(print, flush=True)
 
 OUT = "site"
 HOURS = 120
@@ -83,14 +87,17 @@ def render(rain, snow, cape, region, path):
                 if storm[y, x]:
                     bolt = [(x+2,y-9),(x-5,y+1),(x-1,y+1),(x-3,y+9),(x+5,y-2),(x+1,y-2)]
                     draw.polygon(bolt, fill=(255,235,40,255), outline=(60,50,0,255))
-    pic.quantize(255, method=Image.Quantize.FASTOCTREE).save(path, optimize=True)
+    pic.quantize(255, method=Image.Quantize.FASTOCTREE).save(path, compress_level=6)
 
 
 def save_frame(model, key, when, rain, snow, cape, u, v, t2):
     folder = f"{OUT}/data/{model['name']}"
     os.makedirs(folder, exist_ok=True)
-    for region in REGIONS:
-        render(rain, snow, cape, region, f"{folder}/{key}_{region}.png")
+    for region in REGIONS:   # 여러 장을 동시에 그림
+        job = POOL.submit(render, rain, snow, cape, region, f"{folder}/{key}_{region}.png")
+        JOBS.append(job)
+    while len(JOBS) > 8:   # 메모리가 넘치지 않게 기다림
+        JOBS.pop(0).result()
     with open(f"{folder}/{key}_wind.json", "w") as f:   # 2.5도 간격 바람
         json.dump({"u": np.rint(u[::10, ::10]).astype(int).tolist(),
                    "v": np.rint(v[::10, ::10]).astype(int).tolist()}, f, separators=(",", ":"))
@@ -98,6 +105,9 @@ def save_frame(model, key, when, rain, snow, cape, u, v, t2):
         value = sample(t2, np.array([lat]), np.array([lon]))[0, 0]
         series.append(round(float(value) - 273.15))
     model["frames"].append({"t": int(when.timestamp() * 1000), "id": key})
+
+
+POOL, JOBS = None, []
 
 
 def new_model(name):
@@ -128,6 +138,14 @@ def gfs_download(run, step, path):
             time.sleep(15)
 
 
+def gfs_steps(offset):
+    """GFS는 120시간까지 1시간 간격, 그 뒤는 3시간 간격으로만 파일이 있음"""
+    end = offset + HOURS
+    if end > 120:
+        end = (end + 2) // 3 * 3
+    return [s for s in range(offset, end + 1) if s <= 120 or s % 3 == 0]
+
+
 def build_gfs(tmp):
     base = NOW.replace(hour=NOW.hour // 6 * 6, minute=0, second=0, microsecond=0)
     path = f"{tmp}/gfs.grib2"
@@ -135,19 +153,20 @@ def build_gfs(tmp):
         run = base - timedelta(hours=6 * back)
         offset = int((NOW - run).total_seconds() // 3600)
         try:
-            gfs_download(run, offset + HOURS, path)
+            gfs_download(run, gfs_steps(offset)[-1], path)
             break
         except Exception as error:
             print("GFS", run, "아직 없음:", error)
     else:
         raise RuntimeError("GFS 자료를 찾지 못했습니다")
     model = new_model("gfs")
-    for step in range(offset, offset + HOURS + 1):
+    steps = gfs_steps(offset)
+    for step in steps:
         gfs_download(run, step, path)
         d = read_grib(path)
         save_frame(model, f"{step:03d}", run + timedelta(hours=step), d["prate"] * 3600,
                    d["csnow"], d["cape"], d["10u"], d["10v"], d["2t"])
-        print("GFS", step)
+        print(f"GFS {steps.index(step) + 1}/{len(steps)}")
     model["run"] = f"{run:%m/%d %H}UTC"
     return model
 
@@ -180,17 +199,24 @@ def build_ecmwf(tmp):
         snow = np.isin(np.rint(d["ptype"]), [5, 6]).astype("float32")
         save_frame(model, f"{step:03d}", run + timedelta(hours=step), rain, snow, cape,
                    d["10u"], d["10v"], d["2t"])
-        print("ECMWF", step)
+        print(f"ECMWF {steps.index(step) + 1}/{len(steps)}")
     model["run"] = f"{run:%m/%d %H}UTC"
     return model
 
 
 def main():
+    global POOL
+    POOL = ProcessPoolExecutor(max_workers=os.cpu_count())
+    started = time.time()
     models = {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, build in (("ecmwf", build_ecmwf), ("gfs", build_gfs)):
             try:
+                print(name, "시작")
                 models[name] = build(tmp)
+                while JOBS:
+                    JOBS.pop(0).result()
+                print(name, "완료", int((time.time() - started) / 60), "분 경과")
             except Exception as error:
                 print(name, "실패:", repr(error))
     if len(models) < 2:   # 하나라도 실패하면 이전 화면을 그대로 둠
