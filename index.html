@@ -36,6 +36,14 @@
   #target:after{top:14px;left:0;height:2px;width:30px}
   #info{position:absolute;left:8px;right:8px;bottom:20px;z-index:1000;background:rgba(255,255,255,.93);color:#123;border-radius:12px;padding:8px 12px;font-size:13px;line-height:1.6;pointer-events:none;box-shadow:0 1px 6px rgba(0,0,0,.3)}
   #info b{font-size:20px}
+  #panel{width:100%;max-width:330px;background:rgba(255,255,255,.96);color:#123;border-radius:12px;padding:10px 12px;box-shadow:0 2px 8px rgba(0,0,0,.35);font-size:14px}
+  #panel[hidden]{display:none}
+  #panel label{display:flex;align-items:center;gap:8px;margin-bottom:6px;white-space:nowrap}
+  #panel input[type=range]{flex:1;min-width:0;height:30px}
+  #colors{display:flex;gap:10px;margin:4px 0 10px}
+  #colors button{width:32px;height:32px;padding:0;border-radius:50%;border:2px solid #fff}
+  #colors button.on{outline:3px solid #2979ff}
+  #defaults{background:#eef2f7}
 </style>
 </head>
 <body>
@@ -49,7 +57,17 @@
     <button data-m="gfs">GFS</button>
     <button id="home">한국</button>
     <button id="reload">새로고침</button>
+    <button id="arrowBtn">화살표 설정</button>
     <div id="status">불러오는 중...</div>
+    <div id="panel" hidden>
+      <label><input type="checkbox" id="on"> 화살표 보기</label>
+      <label>개수 <input type="range" id="count" min="20" max="500" step="10"></label>
+      <label>크기 <input type="range" id="size" min="0.5" max="2.5" step="0.1"></label>
+      <label>굵기 <input type="range" id="width" min="1" max="5" step="0.2"></label>
+      <label>속도 <input type="range" id="speed" min="0" max="3" step="0.1"></label>
+      <div id="colors"></div>
+      <button id="defaults">처음 값으로</button>
+    </div>
   </div>
 </div>
 <div id="now">-</div>
@@ -190,24 +208,55 @@ const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => 
 // 바람 흐름
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
+// 화살표 설정 (폰에 저장)
+const DEFAULTS = {on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
+let opt = {...DEFAULTS};
+try{ Object.assign(opt, JSON.parse(localStorage.getItem("arrows"))); }catch(e){}
+function showOptions(){
+  $("on").checked = opt.on;
+  for(const k of ["count","size","width","speed"]) $(k).value = opt[k];
+  document.querySelectorAll("#colors button").forEach(b => b.classList.toggle("on", b.dataset.c === opt.color));
+}
+function saveOptions(){
+  try{ localStorage.setItem("arrows", JSON.stringify(opt)); }catch(e){}
+  dots = []; showOptions();
+}
+$("colors").innerHTML = COLORS.map(c => `<button data-c="${c}" style="background:${c}" aria-label="색 ${c}"></button>`).join("");
+$("colors").onclick = e => { if(e.target.dataset.c){ opt.color = e.target.dataset.c; saveOptions(); } };
+$("on").onchange = e => { opt.on = e.target.checked; saveOptions(); };
+for(const k of ["count","size","width","speed"]) $(k).oninput = e => { opt[k] = +e.target.value; saveOptions(); };
+$("defaults").onclick = () => { opt = {...DEFAULTS}; saveOptions(); };
+$("arrowBtn").onclick = () => { $("panel").hidden = !$("panel").hidden; };
+showOptions();
+
 function animate(){
   requestAnimationFrame(animate);
   const W = wind.width, H = wind.height;
-  wctx.globalCompositeOperation = "destination-in";
-  wctx.fillStyle = "rgba(0,0,0,.9)"; wctx.fillRect(0,0,W,H);
-  wctx.globalCompositeOperation = "source-over";
-  if(!meta || !winds) return;
-  while(dots.length < 350) dots.push({x:Math.random()*W, y:Math.random()*H, age:Math.random()*60});
-  wctx.strokeStyle = "rgba(30,50,80,.4)"; wctx.lineWidth = 1.2; wctx.beginPath();
+  wctx.clearRect(0,0,W,H);
+  if(!meta || !winds || !opt.on) return;
+  while(dots.length < opt.count) dots.push({x:Math.random()*W, y:Math.random()*H, age:Math.random()*90});
+  const path = new Path2D();
   for(const d of dots){
     const p = map.containerPointToLatLng([d.x,d.y]);
     const u = windAt(winds.u,p.lat,p.lng), v = windAt(winds.v,p.lat,p.lng);
-    if(d.age++ > 60 || d.x < 0 || d.y < 0 || d.x > W || d.y > H){
+    const speed = Math.hypot(u,v);
+    if(d.age++ > 90 || d.x < 0 || d.y < 0 || d.x > W || d.y > H || !(speed > 0.3)){
       d.x = Math.random()*W; d.y = Math.random()*H; d.age = 0; continue;
     }
-    wctx.moveTo(d.x,d.y); d.x += u*0.25; d.y -= v*0.25; wctx.lineTo(d.x,d.y);
+    d.x += u*0.12*opt.speed; d.y -= v*0.12*opt.speed;
+    // 바람이 셀수록 긴 화살표. 끝(머리)이 바람이 가는 쪽
+    const len = Math.min(26, 11+speed)*opt.size, head = opt.size, dx = u/speed, dy = -v/speed;
+    const hx = d.x+dx*len/2, hy = d.y+dy*len/2;
+    path.moveTo(d.x-dx*len/2, d.y-dy*len/2); path.lineTo(hx,hy);
+    path.moveTo(hx-(dx*6+dy*4.5)*head, hy-(dy*6-dx*4.5)*head); path.lineTo(hx,hy);
+    path.lineTo(hx-(dx*6-dy*4.5)*head, hy-(dy*6+dx*4.5)*head);
   }
-  wctx.stroke();
+  wctx.lineCap = wctx.lineJoin = "round";
+  // 흰 테두리를 먼저 그려 어떤 바탕에서도 보이게 함
+  // 흰 화살표는 테두리를 검게
+  wctx.strokeStyle = opt.color === "#ffffff" ? "#222" : "rgba(255,255,255,.95)"; wctx.lineWidth = opt.width+2.3; wctx.stroke(path);
+  wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width; wctx.stroke(path);
 }
 
 function buildStrip(){
