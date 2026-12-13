@@ -44,6 +44,10 @@
   #colors button{width:32px;height:32px;padding:0;border-radius:50%;border:2px solid #fff}
   #colors button.on{outline:3px solid #2979ff}
   #defaults{background:#eef2f7}
+  body.dark #map{background:#101f38}
+  body.dark .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) saturate(.45) brightness(.7)}
+  body.dark .city{color:#fff;text-shadow:0 0 3px #000,0 0 3px #000,0 0 3px #000}
+  body.dark #status{color:#fff;text-shadow:0 0 4px #000,0 0 4px #000}
 </style>
 </head>
 <body>
@@ -57,10 +61,12 @@
     <button data-m="gfs">GFS</button>
     <button id="home">한국</button>
     <button id="reload">새로고침</button>
-    <button id="arrowBtn">화살표 설정</button>
+    <button id="arrowBtn">화면 설정</button>
     <div id="status">불러오는 중...</div>
     <div id="panel" hidden>
-      <label><input type="checkbox" id="on"> 화살표 보기</label>
+      <label><input type="checkbox" id="dark"> 어두운 남색 바탕</label>
+      <label><input type="checkbox" id="on"> 바람 보기</label>
+      <label><input type="checkbox" id="flow"> 바람을 흐름선으로 (끄면 화살표)</label>
       <label>개수 <input type="range" id="count" min="20" max="500" step="10"></label>
       <label>크기 <input type="range" id="size" min="0.5" max="2.5" step="0.1"></label>
       <label>굵기 <input type="range" id="width" min="1" max="5" step="0.2"></label>
@@ -209,12 +215,13 @@ const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => 
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
 // 화살표 설정 (폰에 저장)
-const DEFAULTS = {on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const DEFAULTS = {dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
 const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
 let opt = {...DEFAULTS};
 try{ Object.assign(opt, JSON.parse(localStorage.getItem("arrows"))); }catch(e){}
 function showOptions(){
-  $("on").checked = opt.on;
+  for(const k of ["on","dark","flow"]) $(k).checked = opt[k];
+  document.body.classList.toggle("dark", opt.dark);
   for(const k of ["count","size","width","speed"]) $(k).value = opt[k];
   document.querySelectorAll("#colors button").forEach(b => b.classList.toggle("on", b.dataset.c === opt.color));
 }
@@ -225,6 +232,9 @@ function saveOptions(){
 $("colors").innerHTML = COLORS.map(c => `<button data-c="${c}" style="background:${c}" aria-label="색 ${c}"></button>`).join("");
 $("colors").onclick = e => { if(e.target.dataset.c){ opt.color = e.target.dataset.c; saveOptions(); } };
 $("on").onchange = e => { opt.on = e.target.checked; saveOptions(); };
+$("flow").onchange = e => { opt.flow = e.target.checked; saveOptions(); };
+// 바탕이 바뀌면 잘 보이는 바람 색으로 함께 바꿈
+$("dark").onchange = e => { opt.dark = e.target.checked; opt.color = opt.dark ? "#ffffff" : "#111111"; saveOptions(); };
 for(const k of ["count","size","width","speed"]) $(k).oninput = e => { opt[k] = +e.target.value; saveOptions(); };
 $("defaults").onclick = () => { opt = {...DEFAULTS}; saveOptions(); };
 $("arrowBtn").onclick = () => { $("panel").hidden = !$("panel").hidden; };
@@ -233,7 +243,11 @@ showOptions();
 function animate(){
   requestAnimationFrame(animate);
   const W = wind.width, H = wind.height;
-  wctx.clearRect(0,0,W,H);
+  if(opt.flow && opt.on){   // 흐름선: 지난 자취를 서서히 지움
+    wctx.globalCompositeOperation = "destination-in";
+    wctx.fillStyle = "rgba(0,0,0,.92)"; wctx.fillRect(0,0,W,H);
+    wctx.globalCompositeOperation = "source-over";
+  } else wctx.clearRect(0,0,W,H);
   if(!meta || !winds || !opt.on) return;
   while(dots.length < opt.count) dots.push({x:Math.random()*W, y:Math.random()*H, age:Math.random()*90});
   const path = new Path2D();
@@ -243,6 +257,10 @@ function animate(){
     const speed = Math.hypot(u,v);
     if(d.age++ > 90 || d.x < 0 || d.y < 0 || d.x > W || d.y > H || !(speed > 0.3)){
       d.x = Math.random()*W; d.y = Math.random()*H; d.age = 0; continue;
+    }
+    if(opt.flow){
+      path.moveTo(d.x,d.y); d.x += u*0.2*opt.speed; d.y -= v*0.2*opt.speed; path.lineTo(d.x,d.y);
+      continue;
     }
     d.x += u*0.12*opt.speed; d.y -= v*0.12*opt.speed;
     // 바람이 셀수록 긴 화살표. 끝(머리)이 바람이 가는 쪽
@@ -254,6 +272,7 @@ function animate(){
   }
   wctx.lineCap = wctx.lineJoin = "round";
   // 흰 테두리를 먼저 그려 어떤 바탕에서도 보이게 함
+  if(opt.flow){ wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width*0.7; wctx.stroke(path); return; }
   // 흰 화살표는 테두리를 검게
   wctx.strokeStyle = opt.color === "#ffffff" ? "#222" : "rgba(255,255,255,.95)"; wctx.lineWidth = opt.width+2.3; wctx.stroke(path);
   wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width; wctx.stroke(path);
