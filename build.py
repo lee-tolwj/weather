@@ -1,5 +1,5 @@
 """ECMWF·GFS 원본(GRIB2)을 받아 지도 이미지로 만듭니다."""
-import functools, json, math, os, tempfile, time, urllib.parse, urllib.request
+import functools, json, math, os, signal, tempfile, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor
@@ -172,18 +172,64 @@ def build_gfs(tmp):
 
 
 # ---------- ECMWF (Open Data, 3시간 간격) ----------
-def build_ecmwf(tmp):
+# 같은 ECMWF 원본을 제공하는 곳들. 한 곳이 바쁘면(503) 다음 곳에서 받음
+SOURCES = ["azure", "google", "ecmwf", "aws"]
+LIMIT = 180   # 한 곳에서 파일 하나를 받는 최대 시간(초)
+
+
+class TooSlow(BaseException):
+    """내려받기가 멈춘 경우. 라이브러리의 자체 재시도에 잡히지 않게 BaseException 사용"""
+
+
+def too_slow(*_):
+    raise TooSlow(f"{LIMIT}초 넘게 걸림")
+
+
+def ecmwf_client(source):
     from ecmwf.opendata import Client
-    client = Client(source="aws")
-    run = client.latest(type="fc", step=144, param="tp").replace(tzinfo=timezone.utc)
+    try:   # 기본값(2분 간격 500번)은 너무 길어서 줄임
+        return Client(source=source, maximum_retries=2, retry_after=10)
+    except TypeError:
+        return Client(source=source)
+
+
+def from_any_source(action):
+    """되는 곳을 찾을 때까지 차례로 시도. 성공한 곳은 다음에도 먼저 사용"""
+    signal.signal(signal.SIGALRM, too_slow)
+    last = None
+    for turn in range(2):
+        for source in list(SOURCES):
+            try:
+                signal.alarm(LIMIT)
+                result = action(ecmwf_client(source))
+                signal.alarm(0)
+                SOURCES.remove(source)
+                SOURCES.insert(0, source)
+                return result
+            except (Exception, TooSlow) as error:
+                signal.alarm(0)
+                last = error
+                print("ECMWF", source, "실패, 다음 곳으로:", repr(error)[:200])
+        time.sleep(30)
+    raise RuntimeError(f"모든 ECMWF 서버에서 받지 못했습니다: {last!r}")
+
+
+def build_ecmwf(tmp):
+    run = from_any_source(
+        lambda c: c.latest(type="fc", step=144, param="tp")).replace(tzinfo=timezone.utc)
     offset = int((NOW - run).total_seconds() // 3600)
     steps = [s for s in range(0, 145, 3) if offset - 3 <= s <= offset + HOURS]
 
     def fetch(step, params):
         path = f"{tmp}/ec.grib2"
-        client.retrieve(date=run.strftime("%Y%m%d"), time=run.hour, type="fc",
-                        step=step, param=params, target=path)
-        return read_grib(path)
+        def get(client):
+            if os.path.exists(path):   # 받다 만 파일은 지우고 새로 받음
+                os.remove(path)
+            client.retrieve(date=run.strftime("%Y%m%d"), time=run.hour, type="fc",
+                            step=step, param=params, target=path)
+            return read_grib(path)
+
+        return from_any_source(get)
 
     model = new_model("ecmwf")
     before = fetch(steps[0] - 3, ["tp"])["tp"] if steps[0] else None
