@@ -192,6 +192,7 @@ function drawCities(){
   if(!meta) return;
   const {i} = around();
   meta.cities.forEach(([name,lat,lon],n) => {
+    if(krCovers(lat,lon)) return;
     L.marker([lat,lon],{interactive:false, icon:L.divIcon({className:"city", iconSize:[90,32],
       html:`${name}<br>${meta.models[model].temps[n][i]}°`})}).addTo(labels);
   });
@@ -302,7 +303,7 @@ function update(){
   pos = Math.max(0, Math.min(HOURS(), pos));
   const k = Math.round(pos), d = kst(k);
   $("now").textContent = `${d.getUTCMonth()+1}월 ${d.getUTCDate()}일 (${weekday(d)}) ${String(d.getUTCHours()).padStart(2,"0")}:00`;
-  if(k !== labelHour){ labelHour = k; drawCities(); }
+  if(k !== labelHour){ labelHour = k; drawCities(); drawPlaces(); drawKrLabels(); clearTimeout(krTimer); krTimer = setTimeout(loadKrTemps, 900); }
   showSpot(); paint();
 }
 // 두 모델이 모두 가진 시간까지만 이동
@@ -346,6 +347,7 @@ function drawPlaces(){
   for(const [name,lat,lon,min,sea] of PLACES){
     // 나라 이름은 가까이 확대하면 숨김
     if(z < min || shown.has(name) || (min <= 3 && z > 6)) continue;
+    if(!sea && krCovers(lat,lon)) continue;
     L.marker([lat,lon],{interactive:false, icon:L.divIcon({className:"place"+(sea ? " sea" : ""), iconSize:[120,20], html:name})}).addTo(placeLayer);
   }
 }
@@ -371,7 +373,7 @@ async function loadLand(){
     opt.simple = false; setBase(); $("simple").checked = false;
   }finally{ loadingLand = false; }
 }
-const CREDIT = "ECMWF(CC BY 4.0) · NOAA · Open-Meteo · Natural Earth";
+const CREDIT = "ECMWF(CC BY 4.0) · NOAA · Open-Meteo · Natural Earth · 통계청";
 function setBase(){
   document.body.classList.toggle("simple", opt.simple);
   map.attributionControl.removeAttribution(CREDIT);
@@ -384,7 +386,118 @@ function setBase(){
     setTiles(opt.big);
   }
   drawPlaces();
+  drawKorea();
 }
+// ---------- 확대하면 한국 행정구역 경계·이름·기온 (통계청 2018, 공공누리 1유형) ----------
+const KR_URL = "https://cdn.jsdelivr.net/gh/southkorea/southkorea-maps@fe65e05e549d04083e52f380a7e9166a8ea0a01e/kostat/2018/json/";
+const KR = {city:{file:"skorea-municipalities-2018-topo-simple.json", zoom:8, list:null},
+            town:{file:"skorea-submunicipalities-2018-topo-simple.json", zoom:10, list:null}};
+const krLabels = L.layerGroup().addTo(map);
+let krShapes = [], krTimer = null, krRequest = 0, krPicked = [];
+const krTemps = {};
+const linesCanvas = L.canvas({pane:"lines"}), landCanvas = L.canvas({pane:"land"});
+
+// 이 지점의 이름을 행정구역 이름이 대신하는지
+function krCovers(lat,lon){
+  return opt.simple && !!KR.city.list && map.getZoom() >= KR.city.zoom && lat > 33 && lat < 38.6 && lon > 124.5 && lon < 131;
+}
+// 가장 큰 조각의 무게중심을 이름 위치로, 전체 범위를 화면 검사용으로 계산
+function prepare(feature){
+  const g = feature.geometry, polys = g.type === "Polygon" ? [g.coordinates] : g.coordinates;
+  let best = 0, at = null, s = 90, w = 180, n = -90, e = -180;
+  for(const poly of polys){
+    const ring = poly[0];
+    let area = 0, x = 0, y = 0;
+    for(let i=0;i<ring.length-1;i++){
+      const [x0,y0] = ring[i], [x1,y1] = ring[i+1], c = x0*y1-x1*y0;
+      area += c; x += (x0+x1)*c; y += (y0+y1)*c;
+      s = Math.min(s,y0); n = Math.max(n,y0); w = Math.min(w,x0); e = Math.max(e,x0);
+    }
+    if(Math.abs(area) > best){ best = Math.abs(area); at = [y/(3*area), x/(3*area)]; }
+  }
+  const name = feature.properties.name.replace(/^(.+시)(.+구)$/, "$1 $2");
+  return {feature, name, at, size:best, box:[s,w,n,e], code:feature.properties.code};
+}
+async function loadKr(level){
+  const k = KR[level];
+  if(k.list || k.loading) return;
+  k.loading = true;
+  try{
+    const topo = await fetchJson(KR_URL+k.file);
+    k.list = topojson.feature(topo, topo.objects[Object.keys(topo.objects)[0]]).features
+      .filter(f => f.geometry).map(prepare).filter(f => f.at);
+    drawKorea(); drawPlaces(); drawCities();
+  }catch(e){ $("status").textContent = "행정구역 지도를 불러오지 못했어요"; }
+  finally{ k.loading = false; }
+}
+function drawKorea(){
+  krShapes.forEach(l => l.remove()); krShapes = [];
+  const z = map.getZoom(), b = map.getBounds();
+  const [S,W,N,E] = [b.getSouth(), b.getWest(), b.getNorth(), b.getEast()];
+  const inKorea = S < 38.6 && N > 33 && W < 131 && E > 124.5;
+  const on = opt.simple && z >= KR.city.zoom && inKorea;
+  // 남한만 보일 때는 거친 세계 지도 대신 정밀한 경계를 사용
+  const onlyKorea = on && KR.city.list && N < 38.4 && W > 124.3 && E < 131.2 && !(S < 34.8 && E > 129);
+  if(land && opt.simple){
+    if(onlyKorea){ land.remove(); lines.remove(); } else { land.addTo(map); lines.addTo(map); }
+  }
+  if(!on){ krLabels.clearLayers(); krPicked = []; return; }
+  const seen = level => {
+    const k = KR[level];
+    if(z < k.zoom) return [];
+    if(!k.list){ loadKr(level); return []; }
+    return k.list.filter(f => f.box[0] < N && f.box[2] > S && f.box[1] < E && f.box[3] > W);
+  };
+  const cities = seen("city"), towns = seen("town");
+  const add = (list,pane,renderer,style) => {
+    if(!list.length) return;
+    krShapes.push(L.geoJSON({type:"FeatureCollection", features:list.map(f => f.feature)},
+      {pane, renderer, interactive:false, style}).addTo(map));
+  };
+  add(cities,"land",landCanvas,{stroke:false, fillColor:"#66717d", fillOpacity:1});
+  add(towns,"lines",linesCanvas,{fill:false, color:"#222b35", weight:0.8, opacity:.6});
+  add(cities,"lines",linesCanvas,{fill:false, color:"#141b23", weight:1.8, opacity:.9});
+  pickLabels(cities,towns);
+}
+// 글씨가 겹치지 않는 이름만 고름 (시·군이 먼저, 그다음 넓은 읍·면·동)
+function pickLabels(cities,towns){
+  const size = map.getSize(), fs = opt.font, taken = [];
+  krPicked = [];
+  for(const f of [...cities.sort((a,b) => b.size-a.size), ...towns.sort((a,b) => b.size-a.size)]){
+    const p = map.latLngToContainerPoint(f.at);
+    if(p.x < 20 || p.y < 20 || p.x > size.x-20 || p.y > size.y-20) continue;
+    if(taken.some(q => Math.abs(q.x-p.x) < 68*fs && Math.abs(q.y-p.y) < 36*fs)) continue;
+    taken.push(p); krPicked.push(f);
+    if(krPicked.length >= 40) break;
+  }
+  drawKrLabels();
+  clearTimeout(krTimer); krTimer = setTimeout(loadKrTemps, 900);
+}
+function drawKrLabels(){
+  krLabels.clearLayers();
+  if(!meta) return;
+  const when = new Date(start + Math.round(pos)*HOUR + 9*HOUR).toISOString().slice(0,16);
+  for(const f of krPicked){
+    const t = krTemps[model+f.code], i = t ? t.time.indexOf(when) : -1;
+    const temp = i >= 0 && t.temp[i] != null ? `<br>${Math.round(t.temp[i])}°` : "";
+    L.marker(f.at,{interactive:false, icon:L.divIcon({className:"place", iconSize:[120,36], html:f.name+temp})}).addTo(krLabels);
+  }
+}
+// 보이는 이름들의 기온을 한 번에 요청
+async function loadKrTemps(){
+  const m = model, id = ++krRequest;
+  const need = krPicked.filter(f => !krTemps[m+f.code] || Date.now()-krTemps[m+f.code].at > FRESH);
+  if(!need.length) return;
+  try{
+    const d = await fetchJson("https://api.open-meteo.com/v1/forecast"
+      + `?latitude=${need.map(f => f.at[0].toFixed(3))}&longitude=${need.map(f => f.at[1].toFixed(3))}`
+      + `&models=${m === "gfs" ? "gfs_seamless" : "ecmwf_ifs"}&hourly=temperature_2m&forecast_days=7&timezone=Asia%2FSeoul`);
+    (need.length > 1 ? d : [d]).forEach((x,n) => krTemps[m+need[n].code] = {time:x.hourly.time, temp:x.hourly.temperature_2m, at:Date.now()});
+    if(id === krRequest) drawKrLabels();
+  }catch(e){}   // 기온을 못 받아도 이름은 그대로 표시
+}
+map.on("moveend", drawKorea);
+
 function showOptions(){
   for(const k of ["on","dark","flow"]) $(k).checked = opt[k];
   document.body.classList.toggle("dark", opt.dark);
