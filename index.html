@@ -204,58 +204,6 @@ const FRESH = 30*60*1000;   // 지점 정보를 다시 받기까지의 시간
 const DIR = ["북","북동","동","남동","남","남서","서","북서"];
 const num = (v,d,unit) => v == null ? "-" : v.toFixed(d) + unit;
 // 지도 이미지의 + 위치 색을 읽어 mm/h 값으로 바꿈
-const LEVELS = [0.1,1,3,7,10,20,30,50];
-const RAIN = [[70,160,235],[20,100,235],[0,190,170],[40,200,40],[235,220,0],[235,40,30],[200,0,170],[255,230,255]];
-const SNOW = [[215,215,250],[180,175,245],[150,135,235],[125,100,225],[105,70,205],[90,50,180],[70,30,150],[50,20,120]];
-const images = {};
-function loadImage(url){
-  if(!images[url]) images[url] = new Promise((ok,fail) => {
-    const img = new Image();
-    img.onload = () => ok(img); img.onerror = () => { delete images[url]; fail(); };
-    img.src = url;
-  });
-  const keys = Object.keys(images); if(keys.length > 6) delete images[keys[0]];
-  return images[url];
-}
-const picker = document.createElement("canvas"); picker.width = picker.height = 15;
-const pctx = picker.getContext("2d", {willReadFrequently:true});
-const mercY = lat => Math.log(Math.tan(Math.PI/4 + lat*Math.PI/360));
-function toRate(r,g,b){
-  let best = 0, gap = 1e9;
-  for(const ramp of [RAIN,SNOW]) for(let n=0;n<LEVELS.length-1;n++) for(let f=0;f<=1;f+=0.05){
-    const d = [r,g,b].reduce((sum,c,k) => sum + (ramp[n][k]+(ramp[n+1][k]-ramp[n][k])*f-c)**2, 0);
-    if(d < gap){ gap = d; best = LEVELS[n]+(LEVELS[n+1]-LEVELS[n])*f; }
-  }
-  return best;
-}
-async function pixelRate(url,area,lat,lng){
-  const img = await loadImage(url), [[s,w],[n,e]] = area;
-  const lon = ((lng+180)%360+360)%360-180;
-  const x = (lon-w)/(e-w)*img.width, y = (mercY(n)-mercY(lat))/(mercY(n)-mercY(s))*img.height;
-  pctx.clearRect(0,0,15,15); pctx.drawImage(img, Math.floor(x)-7, Math.floor(y)-7, 15, 15, 0, 0, 15, 15);
-  const d = pctx.getImageData(0,0,15,15).data;
-  // 가운데에서 가까운 점부터 확인 (번개 그림은 불투명해서 건너뜀)
-  const order = [...Array(225).keys()].sort((a,b) => Math.hypot(a%15-7,(a/15|0)-7) - Math.hypot(b%15-7,(b/15|0)-7));
-  for(const i of order){
-    const [r,g,b,a] = d.slice(i*4,i*4+4);
-    if(a > 232) continue;
-    return a < 40 ? 0 : toRate(r,g,b);
-  }
-  return 0;
-}
-let mapRead = 0;
-async function readMap(){
-  const id = ++mapRead, box = $("mapval");
-  if(!box || !meta) return;
-  const c = map.getCenter(), {i,j,mix} = around();
-  const reg = region(), area = AREAS[reg];
-  try{
-    const a = await pixelRate(src(i,reg),area,c.lat,c.lng), b = mix ? await pixelRate(src(j,reg),area,c.lat,c.lng) : a;
-    if(id !== mapRead) return;
-    const v = a+(b-a)*mix;
-    box.textContent = `지도 색 값 약 ${v.toFixed(1)} mm/h` + (model === "ecmwf" ? " (3시간 평균)" : "");
-  }catch(e){ box.textContent = ""; }
-}
 function showSpot(){
   if(!meta) return;
   const s = spot;
@@ -265,11 +213,9 @@ function showSpot(){
   const c = h.weather_code[i], deg = h.wind_direction_10m[i];
   const sky = c >= 95 ? "⛈️ 뇌우" : h.snowfall[i] > 0 ? "❄️ 눈" : h.precipitation[i] >= 0.1 ? "🌧️ 비" : c >= 45 && c <= 48 ? "🌫️ 안개" : c === 3 ? "☁️ 흐림" : c >= 1 ? "🌤️ 구름 조금" : c === 0 ? "☀️ 맑음" : "🌂 비 없음";
   $("info").innerHTML = `<b>${sky} · ${num(h.precipitation[i],1," mm/h")}</b><br>`
-    + `<div id="mapval"></div>`
     + `지난 3시간 합계 ${i >= 2 ? num(h.precipitation[i]+h.precipitation[i-1]+h.precipitation[i-2],1," mm") : "-"}<br>`
     + `기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")} · 눈 ${num(h.snowfall[i],1," cm")}<br>`
     + `바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")} · 위도 ${s.lat}, 경도 ${s.lon}`;
-  readMap();
 }
 async function loadSpot(){
   const id = ++spotRequest, m = model, c = map.getCenter();
@@ -390,8 +336,8 @@ function setBase(){
 }
 // ---------- 확대하면 한국 행정구역 경계·이름·기온 (통계청 2018, 공공누리 1유형) ----------
 const KR_URL = "https://cdn.jsdelivr.net/gh/southkorea/southkorea-maps@fe65e05e549d04083e52f380a7e9166a8ea0a01e/kostat/2018/json/";
-const KR = {city:{file:"skorea-municipalities-2018-topo-simple.json", zoom:8, list:null},
-            town:{file:"skorea-submunicipalities-2018-topo-simple.json", zoom:10, list:null}};
+const KR = {city:{file:"skorea-municipalities-2018-topo-simple.json", zoom:7, list:null},
+            town:{file:"skorea-submunicipalities-2018-topo-simple.json", zoom:9, list:null}};
 const krLabels = L.layerGroup().addTo(map);
 let krShapes = [], krTimer = null, krRequest = 0, krPicked = [];
 const krTemps = {};
@@ -455,15 +401,34 @@ function drawKorea(){
       {pane, renderer, interactive:false, style}).addTo(map));
   };
   add(cities,"land",landCanvas,{stroke:false, fillColor:"#66717d", fillOpacity:1});
-  add(towns,"lines",linesCanvas,{fill:false, color:"#222b35", weight:0.8, opacity:.6});
-  add(cities,"lines",linesCanvas,{fill:false, color:"#141b23", weight:1.8, opacity:.9});
+  add(towns,"lines",linesCanvas,{fill:false, color:"#222b35", weight:z < 11 ? 0.6 : 0.8, opacity:z < 11 ? .45 : .6});
+  add(cities,"lines",linesCanvas,{fill:false, color:"#141b23", weight:z < 8 ? 0.8 : z < 9 ? 1.2 : 1.8, opacity:z < 9 ? .65 : .9});
   pickLabels(cities,towns);
+}
+// 덜 확대했을 때는 구를 합쳐 "서울"·"수원"처럼 도시 하나로 보여줌
+// 이름, 위도, 경도, 우선순위 (겹치면 큰 값을 남김)
+const METRO = {11:["서울",37.566,126.978,9], 21:["부산",35.180,129.076,8], 22:["대구",35.871,128.601,7], 25:["대전",36.350,127.385,6],
+  24:["광주",35.160,126.851,5], 23:["인천",37.456,126.705,4], 26:["울산",35.539,129.311,3], 29:["세종",36.480,127.289,2]};
+function groupCities(list){
+  const out = {};
+  for(const f of list){
+    const metro = METRO[f.code.slice(0,2)];
+    const full = metro ? metro[0] : f.name.split(" ")[0];
+    const name = !metro && full.length > 2 && full !== "광주시" ? full.replace(/(시|군)$/,"") : full;
+    const rank = metro ? metro[3] : /시$/.test(full) ? 1 : 0;
+    const key = metro ? f.code.slice(0,2) : f.code.slice(0,2)+full;
+    if(!out[key] || f.size > out[key].size)
+      out[key] = {name, rank, size:f.size, at:metro ? [metro[1],metro[2]] : f.at, code:"g"+key};
+  }
+  return Object.values(out);
 }
 // 글씨가 겹치지 않는 이름만 고름 (시·군이 먼저, 그다음 넓은 읍·면·동)
 function pickLabels(cities,towns){
   const size = map.getSize(), fs = opt.font, taken = [];
   krPicked = [];
-  for(const f of [...cities.sort((a,b) => b.size-a.size), ...towns.sort((a,b) => b.size-a.size)]){
+  const main = map.getZoom() < KR.town.zoom ? groupCities(cities).sort((a,b) => b.rank-a.rank || b.size-a.size)
+                                             : cities.sort((a,b) => b.size-a.size);
+  for(const f of [...main, ...towns.sort((a,b) => b.size-a.size)]){
     const p = map.latLngToContainerPoint(f.at);
     if(p.x < 20 || p.y < 20 || p.x > size.x-20 || p.y > size.y-20) continue;
     if(taken.some(q => Math.abs(q.x-p.x) < 68*fs && Math.abs(q.y-p.y) < 36*fs)) continue;
