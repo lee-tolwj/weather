@@ -66,6 +66,14 @@
   #play{font-size:calc(20px * var(--fs,1.25))}
   #legend{font-size:calc(12px * var(--fs,1.25))}
   .city{font-size:calc(12px * var(--fs,1.25))}
+  /* 간결한 지도: 해안선·국경 + 흰 글씨 */
+  body.simple #map{background:#46525e}
+  body.simple .leaflet-overlay-pane{mix-blend-mode:normal !important}
+  body.simple .city,.place{color:#fff;font-weight:bold;line-height:1.25;text-align:center;white-space:nowrap;pointer-events:none;
+    text-shadow:-1px -1px 1px #111,1px -1px 1px #111,-1px 1px 1px #111,1px 1px 1px #111,0 0 4px #000}
+  .place{font-size:calc(12px * var(--fs,1.25))}
+  .place.sea{font-style:italic;font-weight:normal;color:#dbe6f0}
+  body.simple #status{color:#fff;text-shadow:0 0 4px #000,0 0 4px #000}
 </style>
 </head>
 <body>
@@ -85,6 +93,7 @@
       <label>글자 크기 <input type="range" id="font" min="1" max="1.8" step="0.05"></label>
       <label>비 진하기 <input type="range" id="rainAlpha" min="0.2" max="1" step="0.05"></label>
       <label><input type="checkbox" id="big"> 지명 글씨 크게</label>
+      <label><input type="checkbox" id="simple"> 간결한 지도 (도로 숨김)</label>
       <label>지도 밝기 <input type="range" id="bright" min="0.4" max="1.1" step="0.02"></label>
       <label><input type="checkbox" id="dark"> 어두운 남색 바탕</label>
       <label><input type="checkbox" id="on"> 바람 보기</label>
@@ -105,6 +114,7 @@
 </div>
 <div id="legend"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const PX = 12, WEEK = "일월화수목금토", HOUR = 3600000;
@@ -302,18 +312,79 @@ const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => 
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
 // 화살표 설정 (폰에 저장)
-const DEFAULTS = {font:1.25, rain:0.8, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const DEFAULTS = {simple:true, font:1.25, rain:0.8, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
 const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
 let opt = {...DEFAULTS};
-try{ Object.assign(opt, JSON.parse(localStorage.getItem("arrows"))); }catch(e){}
+try{
+  const saved = JSON.parse(localStorage.getItem("arrows"));
+  Object.assign(opt, saved);
+  // 처음 간결한 지도로 바뀔 때는 어두운 바탕에 잘 보이는 흰 바람선 사용
+  if(!saved || saved.simple === undefined){ opt.color = "#ffffff"; opt.flow = true; }
+}catch(e){}
 // 가까이 볼수록 지명이 잘 보이게 비구름은 연하게, 지도는 밝게
 function applyView(){
   const z = map.getZoom();
-  const fade = z >= 10 ? 0.45 : z >= 9 ? 0.55 : z >= 8 ? 0.7 : 1;
+  const fade = opt.simple ? 1 : z >= 10 ? 0.45 : z >= 9 ? 0.55 : z >= 8 ? 0.7 : 1;
   document.body.style.setProperty("--rain", (opt.rain*fade).toFixed(2));
   document.body.style.setProperty("--bright", z >= 8 ? Math.max(opt.bright, 0.98) : opt.bright);
 }
 map.on("zoomend", applyView);
+// [이름, 위도, 경도, 보이기 시작하는 확대 단계, 바다 여부]
+const PLACES = [["황해",36,123.5,4,1],["동해",39,133,4,1],["동중국해",29,125.5,4,1],["남해",34,128,7,1],
+["대한민국",36.3,128,3],["일본",36.8,138.2,3],["중국",34,108,3],["몽골",46.8,104,3],["러시아",61,100,2],["인도",22,79,3],["미국",39,-99,2],["캐나다",57,-105,2],["브라질",-10,-52,2],["호주",-25,134,2],
+["인천",37.46,126.71,7],["수원",37.26,127.03,8],["춘천",37.88,127.73,7],["강릉",37.75,128.88,7],["속초",38.2,128.59,8],["원주",37.34,127.92,8],["화성",37.2,126.83,9],["향남",37.13,126.92,10],["평택",36.99,127.11,9],["용인",37.24,127.18,9],["성남",37.42,127.14,9],["고양",37.66,126.83,9],["파주",37.76,126.78,9],["남양주",37.64,127.22,9],["이천",37.27,127.43,9],["여주",37.3,127.64,9],
+["대전",36.35,127.38,6],["세종",36.48,127.29,8],["청주",36.64,127.49,7],["충주",36.99,127.93,8],["천안",36.81,127.11,8],["서산",36.78,126.45,8],["군산",35.97,126.74,8],["전주",35.82,127.15,7],["광주",35.16,126.85,6],["목포",34.81,126.39,7],["여수",34.76,127.66,7],["순천",34.95,127.49,9],
+["대구",35.87,128.6,6],["안동",36.57,128.73,8],["포항",36.02,129.37,7],["울산",35.54,129.31,7],["창원",35.23,128.68,8],["진주",35.18,128.11,8],["통영",34.85,128.43,9],["서귀포",33.25,126.56,8],["울릉",37.48,130.9,6],["백령",37.97,124.71,7],
+["원산",39.15,127.44,7],["함흥",39.92,127.54,7],["청진",41.8,129.78,6],["신의주",40.1,124.4,7],
+["칭다오",36.07,120.38,5],["다롄",38.91,121.61,5],["톈진",39.13,117.2,6],["하얼빈",45.8,126.53,5],["창춘",43.82,125.32,6],["우한",30.59,114.31,5],["난징",32.06,118.8,6],["광저우",23.13,113.26,5],["청두",30.57,104.07,5],["시안",34.34,108.94,5],
+["후쿠오카",33.59,130.4,5],["가고시마",31.6,130.56,6],["히로시마",34.39,132.46,6],["나고야",35.18,136.91,6],["센다이",38.27,140.87,6],["니가타",37.92,139.04,6],["나하",26.21,127.68,5],["울란바토르",47.89,106.91,4],["하바롭스크",48.48,135.07,4]];
+const placeLayer = L.layerGroup().addTo(map);
+function drawPlaces(){
+  placeLayer.clearLayers();
+  if(!opt.simple) return;
+  const z = map.getZoom(), shown = new Set(meta ? meta.cities.map(c => c[0]) : []);
+  for(const [name,lat,lon,min,sea] of PLACES){
+    // 나라 이름은 가까이 확대하면 숨김
+    if(z < min || shown.has(name) || (min <= 3 && z > 6)) continue;
+    L.marker([lat,lon],{interactive:false, icon:L.divIcon({className:"place"+(sea ? " sea" : ""), iconSize:[120,20], html:name})}).addTo(placeLayer);
+  }
+}
+map.on("zoomend", drawPlaces);
+
+// 해안선과 국경 (Natural Earth, 퍼블릭 도메인)
+let land = null, lines = null, loadingLand = false;
+map.createPane("land").style.zIndex = 250;
+map.createPane("lines").style.zIndex = 420;
+map.getPane("lines").style.pointerEvents = "none";
+async function loadLand(){
+  if(land || loadingLand) return;
+  loadingLand = true;
+  try{
+    const world = await fetchJson("https://unpkg.com/world-atlas@2.0.2/countries-50m.json");
+    const shapes = topojson.feature(world, world.objects.countries);
+    // 바탕색은 비구름 아래, 선은 비구름 위에 그려 해안선이 가려지지 않게 함
+    land = L.geoJSON(shapes,{pane:"land", interactive:false, style:{stroke:false, fillColor:"#66717d", fillOpacity:1}});
+    lines = L.geoJSON(shapes,{pane:"lines", interactive:false, style:{fill:false, color:"#1d252e", weight:1.2, opacity:.85}});
+    setBase();
+  }catch(e){
+    $("status").textContent = "간결한 지도를 불러오지 못해 일반 지도를 보여줘요";
+    opt.simple = false; setBase(); $("simple").checked = false;
+  }finally{ loadingLand = false; }
+}
+const CREDIT = "ECMWF(CC BY 4.0) · NOAA · Open-Meteo · Natural Earth";
+function setBase(){
+  document.body.classList.toggle("simple", opt.simple);
+  map.attributionControl.removeAttribution(CREDIT);
+  if(opt.simple){
+    if(tiles){ tiles.remove(); tiles = null; bigTiles = null; }
+    map.attributionControl.addAttribution(CREDIT);
+    if(land){ land.addTo(map); lines.addTo(map); } else loadLand();
+  } else {
+    if(land){ land.remove(); lines.remove(); }
+    setTiles(opt.big);
+  }
+  drawPlaces();
+}
 function showOptions(){
   for(const k of ["on","dark","flow"]) $(k).checked = opt[k];
   document.body.classList.toggle("dark", opt.dark);
@@ -321,7 +392,8 @@ function showOptions(){
   $("font").value = opt.font;
   document.body.style.setProperty("--fs", opt.font);
   $("big").checked = opt.big;
-  setTiles(opt.big);
+  $("simple").checked = opt.simple;
+  setBase();
   applyView();
   $("bright").value = opt.bright;
   for(const k of ["count","size","width","speed"]) $(k).value = opt[k];
@@ -338,6 +410,7 @@ $("bright").oninput = e => { opt.bright = +e.target.value; saveOptions(); };
 $("font").oninput = e => { opt.font = +e.target.value; saveOptions(); };
 $("rainAlpha").oninput = e => { opt.rain = +e.target.value; saveOptions(); };
 $("big").onchange = e => { opt.big = e.target.checked; saveOptions(); };
+$("simple").onchange = e => { opt.simple = e.target.checked; opt.color = opt.simple || opt.dark ? "#ffffff" : "#111111"; saveOptions(); };
 $("flow").onchange = e => { opt.flow = e.target.checked; saveOptions(); };
 // 바탕이 바뀌면 잘 보이는 바람 색으로 함께 바꿈
 $("dark").onchange = e => { opt.dark = e.target.checked; opt.color = opt.dark ? "#ffffff" : "#111111"; saveOptions(); };
@@ -409,6 +482,7 @@ async function load(){
     const next = await fetchJson("data/meta.json?t="+Date.now());
     const selected = meta ? start + pos*HOUR : Date.now();
     meta = next;
+    drawPlaces();
     start = Math.floor(Date.now()/HOUR)*HOUR;
     pos = Math.max(0, (selected-start)/HOUR);
     windKey = ""; labelHour = -1;
