@@ -74,6 +74,27 @@
   .place{font-size:calc(12px * var(--fs,1.25))}
   .place.sea{font-style:italic;font-weight:normal;color:#dbe6f0}
   body.simple #status{color:#fff;text-shadow:0 0 4px #000,0 0 4px #000}
+  /* 날씨 확인 창 */
+  #wxOpen{background:#ffb300;color:#111;font-weight:bold}
+  #wx{position:fixed;inset:0;z-index:3000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:10px}
+  #wx[hidden]{display:none}
+  #wxCard{width:100%;max-width:560px;max-height:100%;overflow-y:auto;background:#161d30;color:#fff;border-radius:22px;padding:14px;font-size:calc(13px * var(--fs,1.25))}
+  #wxHead{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:bold;font-size:1.15em}
+  #wxSel{display:flex;gap:6px;margin:10px 0 6px}
+  #wxSel select{flex:1;min-width:0;font-size:inherit;padding:8px 2px;border:0;border-radius:10px;background:#fff;color:#123}
+  #wxBtns{display:flex;gap:6px;flex-wrap:wrap}
+  #wxCard button{font-size:calc(12px * var(--fs,1.25))}
+  #wxNow{display:flex;gap:12px;align-items:center;margin:12px 0;line-height:1.5}
+  #wxNow b{font-size:2.2em;color:#ffd54f}
+  #wxNow i{display:inline-block;width:.7em;height:.7em;border-radius:50%;margin:0 3px}
+  .wxBig{font-size:4em;line-height:1}
+  .wxRow{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));text-align:center;border-top:1px solid #3a4360;padding:10px 0;font-size:.9em}
+  .wxRow div{display:flex;flex-direction:column;align-items:center;gap:4px;white-space:nowrap}
+  .wxIc{font-size:2.1em;line-height:1.15}
+  .wxRow u{text-decoration:none;color:#90caf9}
+  .wxRow em{font-style:normal;color:#90caf9;font-size:.85em;min-height:1.2em}
+  .wxMsg{padding:30px 0;text-align:center}
+  .wxSrc{font-size:.8em;color:#9aa6c4;text-align:right}
 </style>
 </head>
 <body>
@@ -83,6 +104,7 @@
   <div id="target"></div>
   <div id="info">지도를 움직여 + 를 원하는 곳에 맞추세요</div>
   <div id="top">
+    <button id="wxOpen">날씨 확인</button>
     <button data-m="ecmwf" class="on">ECMWF</button>
     <button data-m="gfs">GFS</button>
     <button id="home">한국</button>
@@ -105,6 +127,14 @@
       <div id="colors"></div>
       <button id="defaults">처음 값으로</button>
     </div>
+  </div>
+</div>
+<div id="wx" hidden>
+  <div id="wxCard">
+    <div id="wxHead"><span id="wxName"></span><button id="wxClose">닫기</button></div>
+    <div id="wxSel"><select id="wxSido"><option>불러오는 중</option></select><select id="wxCity"></select><select id="wxTown"></select></div>
+    <div id="wxBtns"><button id="wxHere">📍 내 위치</button><button id="wxCross">지도 + 위치</button><button id="wxMap">지도에서 보기</button></div>
+    <div id="wxBody"></div>
   </div>
 </div>
 <div id="now">-</div>
@@ -364,17 +394,19 @@ function prepare(feature){
   const name = feature.properties.name.replace(/^(.+시)(.+구)$/, "$1 $2");
   return {feature, name, at, size:best, box:[s,w,n,e], code:feature.properties.code};
 }
-async function loadKr(level){
+function loadKr(level){
   const k = KR[level];
-  if(k.list || k.loading) return;
-  k.loading = true;
-  try{
-    const topo = await fetchJson(KR_URL+k.file);
-    k.list = topojson.feature(topo, topo.objects[Object.keys(topo.objects)[0]]).features
-      .filter(f => f.geometry).map(prepare).filter(f => f.at);
-    drawKorea(); drawPlaces(); drawCities();
-  }catch(e){ $("status").textContent = "행정구역 지도를 불러오지 못했어요"; }
-  finally{ k.loading = false; }
+  if(k.list) return Promise.resolve();
+  if(!k.loading) k.loading = (async () => {
+    try{
+      const topo = await fetchJson(KR_URL+k.file);
+      k.list = topojson.feature(topo, topo.objects[Object.keys(topo.objects)[0]]).features
+        .filter(f => f.geometry).map(prepare).filter(f => f.at);
+      drawKorea(); drawPlaces(); drawCities();
+    }catch(e){ $("status").textContent = "행정구역 지도를 불러오지 못했어요"; }
+    finally{ k.loading = null; }
+  })();
+  return k.loading;
 }
 function drawKorea(){
   krShapes.forEach(l => l.remove()); krShapes = [];
@@ -605,6 +637,127 @@ map.on("movestart", () => { spot = null; spotError = ""; spotRequest++; $("info"
 map.on("moveend", moveSpot);
 addEventListener("resize", resize);
 setInterval(() => { if(!document.hidden){ load(); loadSpot(); } }, 30*60*1000);
+// ---------- 날씨 확인 창: 지역 선택 + 지금·3시간 간격·6일 예보 ----------
+const SIDO = {11:"서울",21:"부산",22:"대구",23:"인천",24:"광주",25:"대전",26:"울산",29:"세종",31:"경기",32:"강원",33:"충북",34:"충남",35:"전북",36:"전남",37:"경북",38:"경남",39:"제주"};
+let wxPlace = {name:"화성시 병점1동", lat:37.207, lon:127.033, code:""}, wxRequest = 0;
+try{ Object.assign(wxPlace, JSON.parse(localStorage.getItem("wxPlace") || "{}")); }catch(e){}
+
+function wxIcon(code, day){
+  if(code >= 95) return "⛈️";
+  if((code >= 71 && code <= 77) || code === 85 || code === 86) return "🌨️";
+  if(code >= 51) return "🌧️";
+  if(code === 45 || code === 48) return "🌫️";
+  if(code === 3) return "☁️";
+  if(code === 2) return day ? "⛅" : "☁️";
+  if(code === 1) return day ? "🌤️" : "🌙";
+  return day ? "☀️" : "🌙";
+}
+const wxDeg = v => v == null ? "-" : Math.round(v)+"°";
+function dust(v, limits){
+  if(v == null) return "-";
+  const n = limits.filter(x => v > x).length;
+  return `<i style="background:${["#2f80ff","#2fbf5f","#ff9f1c","#e5383b"][n]}"></i>${Math.round(v)} ${["좋음","보통","나쁨","매우나쁨"][n]}`;
+}
+async function loadWeather(){
+  const id = ++wxRequest, p = wxPlace;
+  $("wxName").textContent = p.name;
+  $("wxBody").innerHTML = '<div class="wxMsg">불러오는 중...</div>';
+  const at = `latitude=${p.lat.toFixed(3)}&longitude=${p.lon.toFixed(3)}&timezone=Asia%2FSeoul`;
+  try{
+    // 미세먼지를 못 받아도 날씨는 보여줌
+    const [d, air] = await Promise.all([
+      fetchJson("https://api.open-meteo.com/v1/forecast?"+at+"&forecast_days=8&wind_speed_unit=ms"
+        +"&current=temperature_2m,weather_code,is_day,relative_humidity_2m,wind_speed_10m"
+        +"&hourly=temperature_2m,weather_code,is_day,precipitation"
+        +"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
+      fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null)]);
+    if(id !== wxRequest) return;
+    const c = d.current, h = d.hourly, day = d.daily;
+    const now = new Date(Date.now()+9*HOUR).toISOString().slice(0,16), today = now.slice(0,10);
+    const hours = h.time.map((t,i) => [t,i]).filter(([t]) => t > now && +t.slice(11,13) % 3 === 0).slice(0,6);
+    const next = day.time.map((t,i) => [t,i]).filter(([t]) => t > today).slice(0,6);
+    const t0 = day.time.indexOf(today);
+    $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(c.weather_code, c.is_day)}</span><div>
+        <b>${c.temperature_2m.toFixed(1)}°</b>${t0 < 0 ? "" : ` <small>오늘 ${wxDeg(day.temperature_2m_min[t0])} / ${wxDeg(day.temperature_2m_max[t0])}</small>`}<br>
+        습도 ${Math.round(c.relative_humidity_2m)}% · 바람 ${c.wind_speed_10m.toFixed(1)} m/s<br>
+        미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
+      <div class="wxRow">${hours.map(([t,i],n) => {
+        const hr = +t.slice(11,13), label = t.slice(0,10) !== today && (n === 0 || hr === 0) ? "내일 "+hr+"시" : n === 0 ? "오늘 "+hr+"시" : hr+"시";
+        const mm = h.precipitation[i] >= 0.1 ? h.precipitation[i].toFixed(1)+"mm" : "";
+        return `<div><span>${label}</span><span class="wxIc">${wxIcon(h.weather_code[i], h.is_day[i])}</span><span>${wxDeg(h.temperature_2m[i])}</span><em>${mm}</em></div>`;
+      }).join("")}</div>
+      <div class="wxRow">${next.map(([t,i]) => {
+        const d0 = new Date(t+"T00:00:00Z"), rain = day.precipitation_probability_max[i];
+        return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${wxIcon(day.weather_code[i], 1)}</span>
+          <span><u>${wxDeg(day.temperature_2m_min[i])}</u> ${wxDeg(day.temperature_2m_max[i])}</span><em>${rain >= 30 ? "💧"+rain+"%" : ""}</em></div>`;
+      }).join("")}</div>
+      <div class="wxSrc">Open-Meteo 예보 · 다른 날씨 앱과 다를 수 있어요</div>`;
+  }catch(e){
+    if(id === wxRequest) $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
+  }
+}
+function choosePlace(place){
+  wxPlace = place;
+  try{ localStorage.setItem("wxPlace", JSON.stringify(place)); }catch(e){}
+  loadWeather();
+}
+const wxOptions = (first, list) => `<option value="">${first}</option>` + list.map(([v,t]) => `<option value="${v}">${t}</option>`).join("");
+const byName = (a,b) => a[1].localeCompare(b[1],"ko");
+async function fillRegions(){
+  await Promise.all([loadKr("city"), loadKr("town")]);
+  if(!KR.city.list || !KR.town.list){ $("wxSido").innerHTML = wxOptions("지역 목록을 못 불러왔어요", []); return; }
+  $("wxSido").innerHTML = wxOptions("시·도", Object.entries(SIDO));
+  const code = wxPlace.code || (KR.town.list.find(f => f.name === "병점1동") || {}).code || "";
+  if(code){ $("wxSido").value = code.slice(0,2); fillCities(); $("wxCity").value = code.slice(0,5); fillTowns(); $("wxTown").value = code.length > 5 ? code : ""; }
+}
+function fillCities(){
+  const sido = $("wxSido").value;
+  $("wxCity").innerHTML = wxOptions("시·군·구", KR.city.list.filter(f => sido && f.code.startsWith(sido)).map(f => [f.code,f.name]).sort(byName));
+  $("wxTown").innerHTML = wxOptions("읍·면·동", []);
+}
+function fillTowns(){
+  const city = $("wxCity").value;
+  $("wxTown").innerHTML = wxOptions("읍·면·동", KR.town.list.filter(f => city && f.code.startsWith(city)).map(f => [f.code,f.name]).sort(byName));
+}
+function placeOf(f){
+  const city = f.code.length > 5 ? KR.city.list.find(c => c.code === f.code.slice(0,5)) : null;
+  return {name:(city ? city.name+" " : SIDO[f.code.slice(0,2)]+" ")+f.name, lat:f.at[0], lon:f.at[1], code:f.code};
+}
+$("wxOpen").onclick = () => { $("wx").hidden = false; loadWeather(); fillRegions(); };
+$("wxClose").onclick = () => $("wx").hidden = true;
+$("wx").onclick = e => { if(e.target === $("wx")) $("wx").hidden = true; };
+$("wxSido").onchange = () => fillCities();
+$("wxCity").onchange = () => {
+  fillTowns();
+  const f = KR.city.list.find(c => c.code === $("wxCity").value);
+  if(f) choosePlace(placeOf(f));
+};
+$("wxTown").onchange = () => {
+  const f = KR.town.list.find(c => c.code === $("wxTown").value);
+  if(f) choosePlace(placeOf(f));
+};
+$("wxHere").onclick = () => {
+  const fail = () => $("wxName").textContent = "내 위치를 알 수 없어요 (위치 권한 확인)";
+  if(!navigator.geolocation) return fail();
+  $("wxName").textContent = "내 위치 찾는 중...";
+  navigator.geolocation.getCurrentPosition(async pos => {
+    const {latitude:lat, longitude:lon} = pos.coords;
+    await fillRegions();
+    let near = null, gap = 0.04;   // 약 20km 안의 가장 가까운 읍·면·동
+    for(const f of KR.town.list || []){
+      const g = (f.at[0]-lat)**2 + ((f.at[1]-lon)*0.8)**2;
+      if(g < gap){ gap = g; near = f; }
+    }
+    choosePlace({name:near ? placeOf(near).name : "내 위치", lat, lon, code:near ? near.code : ""});
+    fillRegions();
+  }, fail, {timeout:10000});
+};
+$("wxCross").onclick = () => {
+  const c = map.getCenter();
+  choosePlace({name:`지도 + 위치 (${c.lat.toFixed(2)}, ${c.lng.toFixed(2)})`, lat:c.lat, lon:((c.lng+180)%360+360)%360-180, code:""});
+};
+$("wxMap").onclick = () => { $("wx").hidden = true; map.setView([wxPlace.lat, wxPlace.lon], 10); };
+
 resize(); animate(); load(); moveSpot();
 </script>
 </body>
