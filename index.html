@@ -93,6 +93,8 @@
   .wxIc{font-size:2.1em;line-height:1.15}
   .wxRow u{text-decoration:none;color:#90caf9}
   .wxRow em{font-style:normal;color:#90caf9;font-size:.85em;min-height:1.2em}
+  body.wxOnly #wx{background:#161d30;padding:0;align-items:flex-start}
+  body.wxOnly #wxCard{max-width:none;max-height:none;min-height:100%;border-radius:0}
   .wxMsg{padding:30px 0;text-align:center}
   .wxSrc{font-size:.8em;color:#9aa6c4;text-align:right}
 </style>
@@ -758,6 +760,13 @@ $("wxCross").onclick = () => {
 };
 $("wxMap").onclick = () => { $("wx").hidden = true; map.setView([wxPlace.lat, wxPlace.lon], 10); };
 
+if(new URLSearchParams(location.search).has("wx")){
+  document.body.classList.add("wxOnly");
+  $("wx").hidden = false; loadWeather(); fillRegions();
+  $("wxClose").textContent = "지도"; $("wxClose").onclick = () => { location.href = location.pathname; };
+  $("wx").onclick = null;
+  setInterval(() => { if(!document.hidden) loadWeather(); }, 30*60*1000);
+}
 resize(); animate(); load(); moveSpot();
 </script>
 </body>
