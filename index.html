@@ -95,6 +95,7 @@
   .wxRow em{font-style:normal;color:#90caf9;font-size:.85em;min-height:1.2em}
   body.wxOnly #wx{background:#161d30;padding:0;align-items:flex-start}
   body.wxOnly #wxCard{max-width:none;max-height:none;min-height:100%;border-radius:0}
+  .wxE{color:#ffcc80;font-size:.85em}
   .wxMsg{padding:30px 0;text-align:center}
   .wxSrc{font-size:.8em;color:#9aa6c4;text-align:right}
 </style>
@@ -667,33 +668,38 @@ async function loadWeather(){
   const at = `latitude=${p.lat.toFixed(3)}&longitude=${p.lon.toFixed(3)}&timezone=Asia%2FSeoul`;
   try{
     // 미세먼지를 못 받아도 날씨는 보여줌
-    const [d, air] = await Promise.all([
+    const [d, air, ec] = await Promise.all([
       fetchJson("https://api.open-meteo.com/v1/forecast?"+at+"&forecast_days=8&wind_speed_unit=ms"
         +"&current=temperature_2m,weather_code,is_day,relative_humidity_2m,wind_speed_10m"
         +"&hourly=temperature_2m,weather_code,is_day,precipitation"
         +"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
-      fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null)]);
+      fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null),
+      // 지도와 같은 ECMWF 기온도 함께 보여줌 (못 받아도 날씨는 보여줌)
+      fetchJson("https://api.open-meteo.com/v1/forecast?"+at+"&forecast_days=8&models=ecmwf_ifs&hourly=temperature_2m&daily=temperature_2m_max,temperature_2m_min").catch(() => null)]);
     if(id !== wxRequest) return;
     const c = d.current, h = d.hourly, day = d.daily;
     const now = new Date(Date.now()+9*HOUR).toISOString().slice(0,16), today = now.slice(0,10);
     const hours = h.time.map((t,i) => [t,i]).filter(([t]) => t > now && +t.slice(11,13) % 3 === 0).slice(0,6);
     const next = day.time.map((t,i) => [t,i]).filter(([t]) => t > today).slice(0,6);
     const t0 = day.time.indexOf(today);
+    const ecH = t => { const k = ec ? ec.hourly.time.indexOf(t) : -1; return k < 0 ? "" : `<span class="wxE">E ${wxDeg(ec.hourly.temperature_2m[k])}</span>`; };
+    const ecD = t => { const k = ec ? ec.daily.time.indexOf(t) : -1; return k < 0 ? "" : `<span class="wxE">E ${wxDeg(ec.daily.temperature_2m_min[k])} ${wxDeg(ec.daily.temperature_2m_max[k])}</span>`; };
+    const ecNow = ecH(now.slice(0,13)+":00");
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(c.weather_code, c.is_day)}</span><div>
         <b>${c.temperature_2m.toFixed(1)}°</b>${t0 < 0 ? "" : ` <small>오늘 ${wxDeg(day.temperature_2m_min[t0])} / ${wxDeg(day.temperature_2m_max[t0])}</small>`}<br>
-        습도 ${Math.round(c.relative_humidity_2m)}% · 바람 ${c.wind_speed_10m.toFixed(1)} m/s<br>
+        ${ecNow ? `ECMWF 지금 ${ecNow.replace("E ","")}<br>` : ""}습도 ${Math.round(c.relative_humidity_2m)}% · 바람 ${c.wind_speed_10m.toFixed(1)} m/s<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       <div class="wxRow">${hours.map(([t,i],n) => {
         const hr = +t.slice(11,13), label = t.slice(0,10) !== today && (n === 0 || hr === 0) ? "내일 "+hr+"시" : n === 0 ? "오늘 "+hr+"시" : hr+"시";
         const mm = h.precipitation[i] >= 0.1 ? h.precipitation[i].toFixed(1)+"mm" : "";
-        return `<div><span>${label}</span><span class="wxIc">${wxIcon(h.weather_code[i], h.is_day[i])}</span><span>${wxDeg(h.temperature_2m[i])}</span><em>${mm}</em></div>`;
+        return `<div><span>${label}</span><span class="wxIc">${wxIcon(h.weather_code[i], h.is_day[i])}</span><span>${wxDeg(h.temperature_2m[i])}</span>${ecH(t)}<em>${mm}</em></div>`;
       }).join("")}</div>
       <div class="wxRow">${next.map(([t,i]) => {
         const d0 = new Date(t+"T00:00:00Z"), rain = day.precipitation_probability_max[i];
         return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${wxIcon(day.weather_code[i], 1)}</span>
-          <span><u>${wxDeg(day.temperature_2m_min[i])}</u> ${wxDeg(day.temperature_2m_max[i])}</span><em>${rain >= 30 ? "💧"+rain+"%" : ""}</em></div>`;
+          <span><u>${wxDeg(day.temperature_2m_min[i])}</u> ${wxDeg(day.temperature_2m_max[i])}</span>${ecD(t)}<em>${rain >= 30 ? "💧"+rain+"%" : ""}</em></div>`;
       }).join("")}</div>
-      <div class="wxSrc">Open-Meteo 예보 · 다른 날씨 앱과 다를 수 있어요</div>`;
+      <div class="wxSrc">큰 숫자: Open-Meteo 자동 선택 모델 · <span class="wxE">E 주황색</span>: ECMWF(지도와 같은 값)</div>`;
   }catch(e){
     if(id === wxRequest) $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
   }
