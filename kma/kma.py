@@ -1,11 +1,12 @@
 # 기상청 단기예보 조회서비스(공공데이터포털) -> kma.json
 # 키는 환경변수 KMA_KEY (GitHub Secret). 코드/저장소에 키를 쓰지 않는다.
 import os, json, math, sys, time, urllib.request, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 KEY = os.environ["KMA_KEY"].strip()
 KST = timezone(timedelta(hours=9))
-BASE = "http://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/"
+HOST = "apis.data.go.kr/1360000/VilageFcstInfoService_2.0/"
 
 def grid(lat, lon):  # 위경도 -> 기상청 격자(nx, ny)
     RE, GRID, S1, S2, OL, OA, XO, YO = 6371.00877, 5.0, 30.0, 60.0, 126.0, 38.0, 43, 136
@@ -23,21 +24,20 @@ def grid(lat, lon):  # 위경도 -> 기상청 격자(nx, ny)
     return int(ra*math.sin(th)+XO+.5), int(ro-ra*math.cos(th)+YO+.5)
 
 def call(op, **q):
-    url = BASE + op + "?serviceKey=" + KEY + "&" + urllib.parse.urlencode(
+    qs = "?serviceKey=" + KEY + "&" + urllib.parse.urlencode(
         dict(pageNo=1, dataType="JSON", **q))
     last = None
-    for i in range(3):
+    for scheme in ("https://", "http://", "https://"):
         try:
-            with urllib.request.urlopen(url, timeout=30) as r:
+            with urllib.request.urlopen(scheme + HOST + op + qs, timeout=60) as r:
                 j = json.loads(r.read().decode("utf-8"))
             h = j["response"]["header"]
             if h["resultCode"] != "00":
                 raise RuntimeError(op + " " + h["resultCode"] + " " + h["resultMsg"])
-            it = j["response"]["body"]["items"]["item"]
-            return it
+            return j["response"]["body"]["items"]["item"]
         except Exception as e:
             last = e
-            time.sleep(3)
+            time.sleep(2)
     print("실패:", op, str(last).replace(KEY, "***"), file=sys.stderr)
     return None
 
@@ -56,9 +56,7 @@ else:
     fc_d, fc_h = y.strftime("%Y%m%d"), 23
 fc_t = "%02d00" % fc_h
 
-places = json.load(open("kma/places.json", encoding="utf-8"))
-out, ok = [], 0
-for p in places:
+def one(p):
     nx, ny = grid(p["lat"], p["lon"])
     r = dict(p, nx=nx, ny=ny, now=None, hourly={}, daily={})
     a = call("getUltraSrtNcst", base_date=ncst_d, base_time=ncst_t, nx=nx, ny=ny, numOfRows=20)
@@ -75,8 +73,13 @@ for p in places:
             else:
                 r["hourly"].setdefault(k+"T"+x["fcstTime"][:2]+":00", {})[c] = v
         r["fcBase"] = fc_d + fc_t
-    if a or b: ok += 1
-    out.append(r)
+    print(p["name"], "현재", bool(a), "예보", bool(b), flush=True)
+    return r
+
+places = json.load(open("kma/places.json", encoding="utf-8"))
+with ThreadPoolExecutor(max_workers=4) as ex:
+    out = list(ex.map(one, places))
+ok = sum(1 for r in out if r["now"] or r["hourly"])
 
 if ok == 0:
     sys.exit("모든 지역 실패 - 키/활용신청 확인 필요")
