@@ -682,6 +682,12 @@ const WX_FIELDS = "&forecast_days=8&wind_speed_unit=ms"
   + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum";
 // 기상청 동네예보 공식값: GitHub Actions가 1시간마다 kma-data 브랜치에 저장한 파일
 async function loadOfficial(p){
+  // 1순위: Worker가 기상청에서 바로 받아온 최신 예보 (전국 어디든, 30분 저장)
+  try{
+    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?fc=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4));
+    if(j && j.hourly && Object.keys(j.hourly).length){ j.name = shortName(p.name); return j; }
+  }catch(e){}
+  // 2순위: GitHub가 미리 받아둔 파일 (Worker가 실패할 때만)
   try{
     const j = await fetchJson("https://raw.githubusercontent.com/lee-tolwj/weather/kma-data/kma.json?t="+Math.floor(Date.now()/600000));
     let best = null, bd = 6;
@@ -690,11 +696,6 @@ async function loadOfficial(p){
       if(d < bd){ bd = d; best = q; }
     }
     if(best) return best;
-  }catch(e){}
-  // 미리 받아둔 목록에 없는 지역은 Worker가 기상청에서 바로 받아옴
-  try{
-    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?fc=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4));
-    if(j && j.hourly && Object.keys(j.hourly).length){ j.name = shortName(p.name); return j; }
   }catch(e){}
   return null;
 }
