@@ -103,6 +103,7 @@
   .wxTemps small{display:block;font-size:.6em;color:#9aa6c4}
   #wxNow .wxTemps b{color:#fff}
   #wxNow .wxTemps .wxEb{color:#ffb74d}
+  .wxWait{padding:6px 0;color:#ffd27a}
   .wxLegend{font-size:.85em;color:#fff;text-align:right;padding:2px 0}
   .wxMsg{padding:30px 0;text-align:center}
   #wxFav{display:flex;gap:6px;overflow-x:auto;margin:8px 0 2px;padding-bottom:2px}
@@ -600,8 +601,8 @@ function buildStrip(){
   strip.innerHTML = html;
   $("scroll").scrollLeft = pos*PX;
 }
-async function fetchJson(url){
-  const res = await fetch(url);
+async function fetchJson(url, ms){
+  const res = await fetch(url, ms ? {signal:AbortSignal.timeout(ms)} : undefined);
   if(!res.ok) throw new Error(res.status === 429 ? "요청 한도 초과, 잠시 후 다시" : "서버 응답 " + res.status);
   return res.json();
 }
@@ -680,24 +681,67 @@ function dust(v, limits){
 const WX_FIELDS = "&forecast_days=8&wind_speed_unit=ms"
   + "&hourly=temperature_2m,weather_code,is_day,precipitation,relative_humidity_2m,wind_speed_10m"
   + "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum";
-// 기상청 동네예보 공식값: GitHub Actions가 1시간마다 kma-data 브랜치에 저장한 파일
-async function loadOfficial(p){
-  // 1순위: Worker가 기상청에서 바로 받아온 최신 예보 (전국 어디든, 30분 저장)
-  try{
-    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?fc=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4));
-    if(j && j.hourly && Object.keys(j.hourly).length){ j.name = shortName(p.name); return j; }
-  }catch(e){}
-  // 2순위: GitHub가 미리 받아둔 파일 (Worker가 실패할 때만)
-  try{
-    const j = await fetchJson("https://raw.githubusercontent.com/lee-tolwj/weather/kma-data/kma.json?t="+Math.floor(Date.now()/600000));
-    let best = null, bd = 6;
-    for(const q of j.places){
-      const dy = (q.lat-p.lat)*111, dx = (q.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180), d = Math.hypot(dx,dy);
-      if(d < bd){ bd = d; best = q; }
-    }
-    if(best) return best;
-  }catch(e){}
-  return null;
+const WORKER = "https://kma-live.leetolwj.workers.dev/";
+// 받은 값을 폰에 저장해 두고, 다음에 열 때 먼저 보여준 뒤 새 값으로 바꿈
+const ptKey = p => p.lat.toFixed(3)+","+p.lon.toFixed(3);
+const wxMem = {};
+function cGet(kind, p){
+  const k = "wxc:"+kind+":"+ptKey(p);
+  if(!wxMem[k]) try{ wxMem[k] = JSON.parse(localStorage.getItem(k)); }catch(e){}
+  return wxMem[k] || null;
+}
+function cSet(kind, p, j){
+  const k = "wxc:"+kind+":"+ptKey(p);
+  wxMem[k] = {t:Date.now(), j};
+  try{ localStorage.setItem(k, JSON.stringify(wxMem[k])); }catch(e){}
+}
+try{  // 이틀 지난 저장값은 지움
+  for(const k of Object.keys(localStorage)) if(k.startsWith("wxc:")){
+    let t = 0; try{ t = JSON.parse(localStorage.getItem(k)).t; }catch(e){}
+    if(Date.now() - t > 48*HOUR) localStorage.removeItem(k);
+  }
+}catch(e){}
+const kstStr = (ms = Date.now()) => new Date(ms+9*HOUR).toISOString();
+// 지금 나와 있어야 할 가장 최근 발표 (02,05,...,23시, 15분 뒤 제공)
+function latestBase(){
+  const h = +kstStr(Date.now()-15*60000).slice(11,13), b = [23,20,17,14,11,8,5,2].find(x => x <= h);
+  const day = b == null ? kstStr(Date.now()-15*60000-24*HOUR) : kstStr(Date.now()-15*60000);
+  return day.slice(0,10).replaceAll("-","")+String(b ?? 23).padStart(2,"0")+"00";
+}
+const offCached = p => { const c = cGet("off", p); return c && c.j.hourly[kstStr().slice(0,13)+":00"] ? c.j : null; };
+const offPending = {};
+// 기상청 동네예보: Worker가 기상청에서 바로 받아옴. 같은 지역을 겹쳐 요청하지 않음
+function loadOfficial(p){
+  const k = ptKey(p), old = offCached(p);
+  if(old && old.fcBase >= latestBase()) return Promise.resolve(old);
+  return offPending[k] ||= (async () => {
+    try{
+      const j = await fetchJson(WORKER+"?fc=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4), 16000);
+      if(j && j.hourly && Object.keys(j.hourly).length){
+        j.name = shortName(p.name);
+        // 새 발표에 빠진 오늘 최저/최고와 지나간 시간은 저장해 둔 이전 발표에서 채움
+        const today = kstStr().slice(0,10);
+        if(old){
+          j.daily[today] = {...old.daily[today], ...j.daily[today]};
+          for(const t in old.hourly) if(t.slice(0,10) === today && !j.hourly[t]) j.hourly[t] = old.hourly[t];
+        }
+        cSet("off", p, j);
+        return j;
+      }
+    }catch(e){}
+    if(old) return old;
+    // Worker도 실패하고 저장값도 없으면 GitHub가 받아둔 파일
+    try{
+      const j = await fetchJson("https://raw.githubusercontent.com/lee-tolwj/weather/kma-data/kma.json?t="+Math.floor(Date.now()/600000), 8000);
+      let best = null, bd = 6;
+      for(const q of j.places){
+        const dy = (q.lat-p.lat)*111, dx = (q.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180), d = Math.hypot(dx,dy);
+        if(d < bd && q.hourly && q.hourly[kstStr().slice(0,13)+":00"]){ bd = d; best = q; }
+      }
+      return best;
+    }catch(e){}
+    return null;
+  })().finally(() => delete offPending[k]);
 }
 // 체감온도: 추우면 바람 체감(기상청 공식식), 더우면 습도 반영(열지수)
 function feelsLike(T, ws, rh){
@@ -723,47 +767,93 @@ const saveFav = () => { try{ localStorage.setItem("wxFav", JSON.stringify(wxFav)
 const shortName = n => n.split(" ").pop();
 const favIdx = p => wxFav.findIndex(f => Math.hypot((f.lat-p.lat)*111, (f.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180)) < 1);
 const favTemp = {};
+const favHtml = f => `${f.name}<b>${favTemp[ptKey(f)] ?? "-"}</b>`;
 async function renderFav(){
   const box = $("wxFav"); if(!box) return;
-  box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${f.name}<b>${favTemp[f.name] ?? "-"}</b></button>`).join("");
+  box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${favHtml(f)}</button>`).join("");
   $("wxStar").textContent = favIdx(wxPlace) >= 0 ? "★ 즐겨찾기 해제 ("+wxFav.length+"/"+MAX_FAV+")" : "☆ 즐겨찾기 ("+wxFav.length+"/"+MAX_FAV+")";
-  box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:""}); });
+  box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:f.code || ""}); if(f.code) fillRegions(); });
   await Promise.all(wxFav.map(async f => {
     let t = null;
     const lv = await loadLive(f);
     if(lv && lv.km <= 6) t = lv.ta;
     else{
-      try{ const j = await fetchJson("https://api.open-meteo.com/v1/forecast?latitude="+f.lat+"&longitude="+f.lon+"&current=temperature_2m&timezone=Asia%2FSeoul"); t = j.current.temperature_2m; }catch(e){}
+      try{ const j = await fetchJson("https://api.open-meteo.com/v1/forecast?latitude="+f.lat+"&longitude="+f.lon+"&current=temperature_2m&timezone=Asia%2FSeoul", 8000); t = j.current.temperature_2m; }catch(e){}
     }
-    if(t != null) favTemp[f.name] = Math.round(t) + "°";
+    if(t != null) favTemp[ptKey(f)] = Math.round(t) + "°";
   }));
-  box.querySelectorAll(".fv").forEach(b => { const f = wxFav[+b.dataset.i]; b.innerHTML = `${f.name}<b>${favTemp[f.name] ?? "-"}</b>`; });
+  box.querySelectorAll(".fv").forEach(b => { const f = wxFav[+b.dataset.i]; if(f) b.innerHTML = favHtml(f); });
 }
-// 실시간 관측(기상청 AWS 매분자료): Cloudflare Worker가 인증키를 숨기고 전달
+// 실시간 관측(기상청 AWS 매분자료): 지금 지역과 즐겨찾기를 한 번에 요청하고 1분 동안 다시 씀
+const liveMem = {};
+let livePending = null;
 async function loadLive(p){
-  try{
-    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?lat="+p.lat.toFixed(3)+"&lon="+p.lon.toFixed(3));
-    return j && j.ta != null ? j : null;
-  }catch(e){ return null; }
+  const k = ptKey(p), ok = () => liveMem[k] && Date.now() - liveMem[k].t < 60000;
+  if(ok()) return liveMem[k].j;
+  if(livePending){ await livePending; if(ok()) return liveMem[k].j; }
+  const list = [...new Map([p, wxPlace, ...wxFav].map(q => [ptKey(q), q])).values()];
+  const job = livePending = (async () => {
+    try{
+      const r = await fetchJson(WORKER+"?pts="+list.map(ptKey).join(";"), 12000);
+      if(Array.isArray(r)) list.forEach((q,i) => liveMem[ptKey(q)] = {t:Date.now(), j:r[i]});
+    }catch(e){ list.forEach(q => liveMem[ptKey(q)] ||= {t:Date.now()-45000, j:null}); }  // 실패하면 15초 뒤 다시
+  })();
+  await job;
+  if(livePending === job) livePending = null;
+  return ok() ? liveMem[k].j : null;
 }
 async function loadWeather(){
   const id = ++wxRequest, p = wxPlace;
   $("wxName").textContent = p.name;
   $("wxBody").innerHTML = '<div class="wxMsg">불러오는 중...</div>';
   const at = `latitude=${p.lat.toFixed(3)}&longitude=${p.lon.toFixed(3)}&timezone=Asia%2FSeoul`;
-  const get = m => fetchJson("https://api.open-meteo.com/v1/forecast?"+at+WX_FIELDS+"&models="+m).catch(() => null);
+  const S = {kma:null, ec:cGet("ec",p)?.j ?? null, off:offCached(p), live:null, air:cGet("air",p)?.j ?? null, offDone:false, done:false};
+  const show = () => { if(id === wxRequest) renderWeather(S); };
+  const put = (k, v) => { if(v != null) S[k] = v; show(); };
+  const cached = async (kind, url) => {
+    const c = cGet(kind, p);
+    if(c && Date.now() - c.t < 15*60000) return c.j;
+    try{ const j = await fetchJson(url, 10000); cSet(kind, p, j); return j; }catch(e){ return null; }
+  };
+  const model = m => "https://api.open-meteo.com/v1/forecast?"+at+WX_FIELDS+"&models="+m;
+  if(S.ec) show();
+  // 기상청 예보가 늦거나 실패하면 창이 열려 있는 동안 두 번 더 시도
+  const official = async () => {
+    for(let n = 0; n < 3; n++){
+      if(n) await new Promise(r => setTimeout(r, 6000));
+      if(id !== wxRequest || $("wx").hidden) return;
+      const j = await loadOfficial(p);
+      if(j) put("off", j);
+      if(j && j.fcBase >= latestBase()) break;
+    }
+    S.offDone = true; show();
+  };
+  const offJob = official();
+  await Promise.all([
+    cached("ec", model("ecmwf_ifs")).then(async j => {
+      if(!j && !S.ec) put("kma", await cached("kma", model("kma_seamless")));  // ECMWF를 못 받을 때만
+      else put("ec", j);
+    }),
+    loadLive(p).then(j => put("live", j)),
+    cached("air", "https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").then(j => put("air", j))
+  ]);
+  S.done = true; show();
+  await offJob;
+  // 다음에 누를 즐겨찾기 예보를 미리 하나씩 받아둠
+  for(const f of wxFav){
+    if(id !== wxRequest || $("wx").hidden) return;
+    await loadOfficial(f);
+  }
+}
+function renderWeather({kma, ec, off, live, air, offDone, done}){
   try{
-    // 한쪽을 못 받아도 나머지는 보여줌
-    const [kma, ec, off, live, air] = await Promise.all([get("kma_seamless"), get("ecmwf_ifs"), loadOfficial(p), loadLive(p),
-      fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null)]);
-    if(id !== wxRequest) return;
     const base = kma || ec;
     // 실황(지금 기온)이 2시간 넘게 오래됐으면 쓰지 않고, 같은 시각의 동네예보 기온을 씀
     const nt = off && off.nowTime ? Date.UTC(+off.nowTime.slice(0,4), +off.nowTime.slice(4,6)-1, +off.nowTime.slice(6,8), +off.nowTime.slice(8,10)) - 9*HOUR : 0;
     const fresh = Date.now() - nt < 2.5*HOUR;
     const lv = live && live.km <= 6 ? live : null;   // 6km 이내 관측소만 사용
     const oNow = lv ? lv.ta : (off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null);
-    if(!base) throw new Error("no data");
+    if(!base){ if(done) throw new Error("no data"); return; }
     const hv = (d,key,t) => { const k = d && d.hourly[key] ? d.hourly.time.indexOf(t) : -1; return k < 0 ? null : d.hourly[key][k]; };
     const dv = (d,key,t) => { const k = d && d.daily[key] ? d.daily.time.indexOf(t) : -1; return k < 0 ? null : d.daily[key][k]; };
     const first = (...v) => v.find(x => x != null) ?? null;
@@ -796,12 +886,12 @@ async function loadWeather(){
     const tip = fl == null ? "" : `${outfit(fl)}.<br>${rainH.length ? (snowy ? "눈이" : "비가")+" 올 수 있어요 ("+(+rainH[0].slice(11,13))+"시쯤부터): "+(snowy ? "미끄럼 주의" : "우산 챙기세요") : "12시간 안에 비·눈 예보 없음: 우산 필요 없어요"}`;
     const kName = off ? "기상청 동네예보" : "기상청";
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(code(nowH), day(nowH))}</span><div>
-        <div class="wxTemps"><span><small>${kName}</small><b>${kma || off ? kT(nowH) : "-"}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
+        <div class="wxTemps"><span><small>${kName}</small><b>${kT(nowH)}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
         ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${tip ? `<div class="wxTip">${tip}</div>` : ""}
-      ${kma && ec ? "" : `<div class="wxMsg">${kma ? "ECMWF" : "기상청"} 값을 받지 못했어요</div>`}
+      ${off ? "" : `<div class="wxWait">${offDone ? "기상청 서버가 응답하지 않아 예보를 못 받았어요. 잠시 뒤 다시 열어주세요." : "기상청 예보를 받는 중..."}</div>`}
       <div class="wxLegend">흰색 ${kName} · <span class="wxE">주황색 ECMWF</span></div>
       <div class="wxRow">${hours.map((t,n) => {
         const hr = +t.slice(11,13), label = t.slice(0,10) !== today && (n === 0 || hr === 0) ? "내일 "+hr+"시" : n === 0 ? "오늘 "+hr+"시" : hr+"시";
@@ -813,9 +903,9 @@ async function loadWeather(){
         return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${wxIcon(first(dv(kma,"weather_code",t), dv(ec,"weather_code",t)), 1)}</span>
           <span>${range(kma,t).replace(" / "," ")}</span><span class="wxE">${range(ec,t).replace(" / "," ")}</span><em>${mm >= 0.5 ? "💧"+mm.toFixed(0)+"mm" : ""}</em></div>`;
       }).join("")}</div>
-      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근, "+(fresh ? off.nowTime.slice(8,10)+"시 실황" : "예보값")+", 공공데이터포털 제공)" : "기상청 수치예보(Open-Meteo 제공)"}와 ECMWF 값이에요. 출처: 기상청</div>`;
+      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근"+(off.fcBase ? ", "+(+off.fcBase.slice(6,8))+"일 "+(+off.fcBase.slice(8,10))+"시 발표" : "")+")와 " : ""}ECMWF 값이에요. 출처: 기상청</div>`;
   }catch(e){
-    if(id === wxRequest) $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
+    $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
   }
 }
 function choosePlace(place){
@@ -854,7 +944,7 @@ $("wxStar").onclick = () => {
     return;
   }
   if(i >= 0) wxFav.splice(i,1);
-  else wxFav.push({name:shortName(wxPlace.name), lat:wxPlace.lat, lon:wxPlace.lon});
+  else wxFav.push({name:shortName(wxPlace.name), lat:wxPlace.lat, lon:wxPlace.lon, code:wxPlace.code || ""});
   saveFav(); renderFav();
 };
 $("wxClose").onclick = () => $("wx").hidden = true;
