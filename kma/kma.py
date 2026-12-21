@@ -60,6 +60,7 @@ else:
     fc_d, fc_h = y.strftime("%Y%m%d"), 23
 fc_t = "%02d00" % fc_h
 
+places = json.load(open("kma/places.json", encoding="utf-8"))
 def one(p):
     nx, ny = grid(p["lat"], p["lon"])
     r = dict(p, nx=nx, ny=ny, now=None, hourly={}, daily={})
@@ -77,10 +78,16 @@ def one(p):
             else:
                 r["hourly"].setdefault(k+"T"+x["fcstTime"][:2]+":00", {})[c] = v
         r["fcBase"] = fc_d + fc_t
+    # 오늘의 최저/최고(TMN/TMX)는 02시 발표에만 있어서, 이후 시간에는 02시 자료를 따로 받는다
+    today_s = now.strftime("%Y-%m-%d")
+    if (now.hour, now.minute) >= (2, 15) and "TMN" not in r["daily"].get(today_s, {}):
+        c = call("getVilageFcst", base_date=now.strftime("%Y%m%d"), base_time="0200", nx=nx, ny=ny, numOfRows=1000)
+        for x in c or []:
+            if x["category"] in ("TMN", "TMX") and x["fcstDate"] == now.strftime("%Y%m%d"):
+                r["daily"].setdefault(today_s, {})[x["category"]] = float(x["fcstValue"])
     print(p["name"], "현재", bool(a), "예보", bool(b), flush=True)
     return r
 
-places = json.load(open("kma/places.json", encoding="utf-8"))
 with ThreadPoolExecutor(max_workers=4) as ex:
     out = list(ex.map(one, places))
 ok = sum(1 for r in out if r["now"] or r["hourly"])
