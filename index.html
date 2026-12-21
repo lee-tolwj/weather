@@ -698,7 +698,10 @@ async function loadWeather(){
       fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null)]);
     if(id !== wxRequest) return;
     const base = kma || ec;
-    const oNow = off && off.now && off.now.T1H != null ? +off.now.T1H : null;
+    // 실황(지금 기온)이 2시간 넘게 오래됐으면 쓰지 않고, 같은 시각의 동네예보 기온을 씀
+    const nt = off && off.nowTime ? Date.UTC(+off.nowTime.slice(0,4), +off.nowTime.slice(4,6)-1, +off.nowTime.slice(6,8), +off.nowTime.slice(8,10)) - 9*HOUR : 0;
+    const fresh = Date.now() - nt < 2.5*HOUR;
+    const oNow = off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null;
     if(!base) throw new Error("no data");
     const hv = (d,key,t) => { const k = d && d.hourly[key] ? d.hourly.time.indexOf(t) : -1; return k < 0 ? null : d.hourly[key][k]; };
     const dv = (d,key,t) => { const k = d && d.daily[key] ? d.daily.time.indexOf(t) : -1; return k < 0 ? null : d.daily[key][k]; };
@@ -718,8 +721,10 @@ async function loadWeather(){
         // 최저/최고가 없으면 동네예보의 시간별 기온(와 지금 기온)에서 계산
         const v = Object.keys(off.hourly).filter(k => k.slice(0,10) === t && off.hourly[k].TMP != null).map(k => +off.hourly[k].TMP);
         if(t === today && oNow != null) v.push(oNow);
-        lo = first(o.TMN, v.length ? Math.min(...v) : null);
-        hi = first(o.TMX, v.length ? Math.max(...v) : null);
+        // 하루 중 일부 시간만 있는 날(예보 끝자락)은 계산하지 않음. 잘못된 최저/최고가 나오기 때문
+        const full = t === today || v.length >= 20;
+        lo = first(o.TMN, full && v.length ? Math.min(...v) : null);
+        hi = first(o.TMX, full && v.length ? Math.max(...v) : null);
       }
       return `${wxDeg(first(lo, dv(d,"temperature_2m_min",t)))} / ${wxDeg(first(hi, dv(d,"temperature_2m_max",t)))}`;
     };
@@ -741,7 +746,7 @@ async function loadWeather(){
         return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${wxIcon(first(dv(kma,"weather_code",t), dv(ec,"weather_code",t)), 1)}</span>
           <span>${range(kma,t).replace(" / "," ")}</span><span class="wxE">${range(ec,t).replace(" / "," ")}</span><em>${mm >= 0.5 ? "💧"+mm.toFixed(0)+"mm" : ""}</em></div>`;
       }).join("")}</div>
-      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근, 공공데이터포털 제공)" : "기상청 수치예보(Open-Meteo 제공)"}와 ECMWF 값이에요. 출처: 기상청</div>`;
+      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근, "+(fresh ? off.nowTime.slice(8,10)+"시 실황" : "예보값")+", 공공데이터포털 제공)" : "기상청 수치예보(Open-Meteo 제공)"}와 ECMWF 값이에요. 출처: 기상청</div>`;
   }catch(e){
     if(id === wxRequest) $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
   }
