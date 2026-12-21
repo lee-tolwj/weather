@@ -686,6 +686,13 @@ async function loadOfficial(p){
     return best;
   }catch(e){ return null; }
 }
+// 실시간 관측(기상청 AWS 매분자료): Cloudflare Worker가 인증키를 숨기고 전달
+async function loadLive(p){
+  try{
+    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?lat="+p.lat.toFixed(3)+"&lon="+p.lon.toFixed(3));
+    return j && j.ta != null ? j : null;
+  }catch(e){ return null; }
+}
 async function loadWeather(){
   const id = ++wxRequest, p = wxPlace;
   $("wxName").textContent = p.name;
@@ -694,14 +701,15 @@ async function loadWeather(){
   const get = m => fetchJson("https://api.open-meteo.com/v1/forecast?"+at+WX_FIELDS+"&models="+m).catch(() => null);
   try{
     // 한쪽을 못 받아도 나머지는 보여줌
-    const [kma, ec, off, air] = await Promise.all([get("kma_seamless"), get("ecmwf_ifs"), loadOfficial(p),
+    const [kma, ec, off, live, air] = await Promise.all([get("kma_seamless"), get("ecmwf_ifs"), loadOfficial(p), loadLive(p),
       fetchJson("https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").catch(() => null)]);
     if(id !== wxRequest) return;
     const base = kma || ec;
     // 실황(지금 기온)이 2시간 넘게 오래됐으면 쓰지 않고, 같은 시각의 동네예보 기온을 씀
     const nt = off && off.nowTime ? Date.UTC(+off.nowTime.slice(0,4), +off.nowTime.slice(4,6)-1, +off.nowTime.slice(6,8), +off.nowTime.slice(8,10)) - 9*HOUR : 0;
     const fresh = Date.now() - nt < 2.5*HOUR;
-    const oNow = off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null;
+    const lv = live && live.km <= 6 ? live : null;   // 6km 이내 관측소만 사용
+    const oNow = lv ? lv.ta : (off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null);
     if(!base) throw new Error("no data");
     const hv = (d,key,t) => { const k = d && d.hourly[key] ? d.hourly.time.indexOf(t) : -1; return k < 0 ? null : d.hourly[key][k]; };
     const dv = (d,key,t) => { const k = d && d.daily[key] ? d.daily.time.indexOf(t) : -1; return k < 0 ? null : d.daily[key][k]; };
@@ -712,8 +720,8 @@ async function loadWeather(){
     const oH = t => off && off.hourly[t] && off.hourly[t].TMP != null ? +off.hourly[t].TMP : null;
     const kT = (t) => wxDeg(t === nowH && oNow != null ? oNow : first(oH(t), hv(kma,"temperature_2m",t))), eT = (t) => wxDeg(hv(ec,"temperature_2m",t));
     const code = t => first(hv(kma,"weather_code",t), hv(ec,"weather_code",t)), day = t => first(hv(kma,"is_day",t), hv(ec,"is_day",t));
-    const humi = first(hv(kma,"relative_humidity_2m",nowH), hv(ec,"relative_humidity_2m",nowH));
-    const wind = first(hv(kma,"wind_speed_10m",nowH), hv(ec,"wind_speed_10m",nowH));
+    const humi = first(lv && lv.hm, hv(kma,"relative_humidity_2m",nowH), hv(ec,"relative_humidity_2m",nowH));
+    const wind = first(lv && lv.ws, hv(kma,"wind_speed_10m",nowH), hv(ec,"wind_speed_10m",nowH));
     const range = (d,t) => {
       let lo = null, hi = null;
       if(d === kma && off){
@@ -732,7 +740,7 @@ async function loadWeather(){
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(code(nowH), day(nowH))}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kma || off ? kT(nowH) : "-"}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
-        습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
+        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${kma && ec ? "" : `<div class="wxMsg">${kma ? "ECMWF" : "기상청"} 값을 받지 못했어요</div>`}
       <div class="wxLegend">흰색 ${kName} · <span class="wxE">주황색 ECMWF</span></div>
