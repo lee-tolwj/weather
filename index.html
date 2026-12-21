@@ -689,8 +689,14 @@ async function loadOfficial(p){
       const dy = (q.lat-p.lat)*111, dx = (q.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180), d = Math.hypot(dx,dy);
       if(d < bd){ bd = d; best = q; }
     }
-    return best;
-  }catch(e){ return null; }
+    if(best) return best;
+  }catch(e){}
+  // 미리 받아둔 목록에 없는 지역은 Worker가 기상청에서 바로 받아옴
+  try{
+    const j = await fetchJson("https://kma-live.leetolwj.workers.dev/?fc=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4));
+    if(j && j.hourly && Object.keys(j.hourly).length){ j.name = shortName(p.name); return j; }
+  }catch(e){}
+  return null;
 }
 // 체감온도: 추우면 바람 체감(기상청 공식식), 더우면 습도 반영(열지수)
 function feelsLike(T, ws, rh){
@@ -711,6 +717,7 @@ function outfit(f){
 const FAV_DEFAULT = [{name:"병점1동",lat:37.2063,lon:127.0330},{name:"동탄4동",lat:37.1990,lon:127.0970},{name:"매탄3동",lat:37.2560,lon:127.0450}];
 let wxFav = FAV_DEFAULT;
 try{ const f = JSON.parse(localStorage.getItem("wxFav") || "null"); if(Array.isArray(f)) wxFav = f; }catch(e){}
+const MAX_FAV = 7;
 const saveFav = () => { try{ localStorage.setItem("wxFav", JSON.stringify(wxFav)); }catch(e){} };
 const shortName = n => n.split(" ").pop();
 const favIdx = p => wxFav.findIndex(f => Math.hypot((f.lat-p.lat)*111, (f.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180)) < 1);
@@ -718,7 +725,7 @@ const favTemp = {};
 async function renderFav(){
   const box = $("wxFav"); if(!box) return;
   box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${f.name}<b>${favTemp[f.name] ?? "-"}</b></button>`).join("");
-  $("wxStar").textContent = favIdx(wxPlace) >= 0 ? "★ 즐겨찾기 해제" : "☆ 즐겨찾기";
+  $("wxStar").textContent = favIdx(wxPlace) >= 0 ? "★ 즐겨찾기 해제 ("+wxFav.length+"/"+MAX_FAV+")" : "☆ 즐겨찾기 ("+wxFav.length+"/"+MAX_FAV+")";
   box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:""}); });
   await Promise.all(wxFav.map(async f => {
     let t = null;
@@ -841,6 +848,10 @@ function placeOf(f){
 $("wxOpen").onclick = () => { $("wx").hidden = false; loadWeather(); fillRegions(); renderFav(); };
 $("wxStar").onclick = () => {
   const i = favIdx(wxPlace);
+  if(i < 0 && wxFav.length >= MAX_FAV){
+    $("wxStar").textContent = "⚠ "+MAX_FAV+"개가 꽉 찼어요. 하나를 해제하세요";
+    return;
+  }
   if(i >= 0) wxFav.splice(i,1);
   else wxFav.push({name:shortName(wxPlace.name), lat:wxPlace.lat, lon:wxPlace.lon});
   saveFav(); renderFav();
