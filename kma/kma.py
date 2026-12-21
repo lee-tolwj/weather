@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 KEY = os.environ["KMA_KEY"].strip()
 KST = timezone(timedelta(hours=9))
 HOST = "apis.data.go.kr/1360000/VilageFcstInfoService_2.0/"
+DEADLINE = time.time() + 240  # 전체 최대 4분. 넘으면 받은 것만 저장
 
 def grid(lat, lon):  # 위경도 -> 기상청 격자(nx, ny)
     RE, GRID, S1, S2, OL, OA, XO, YO = 6371.00877, 5.0, 30.0, 60.0, 126.0, 38.0, 43, 136
@@ -27,9 +28,13 @@ def call(op, **q):
     qs = "?serviceKey=" + KEY + "&" + urllib.parse.urlencode(
         dict(pageNo=1, dataType="JSON", **q))
     last = None
-    for scheme in ("https://", "http://", "https://"):
+    for scheme in ("https://", "http://"):
+        left = DEADLINE - time.time()
+        if left < 5:
+            last = "시간 초과(전체 제한)"
+            break
         try:
-            with urllib.request.urlopen(scheme + HOST + op + qs, timeout=60) as r:
+            with urllib.request.urlopen(scheme + HOST + op + qs, timeout=min(20, left)) as r:
                 j = json.loads(r.read().decode("utf-8"))
             h = j["response"]["header"]
             if h["resultCode"] != "00":
@@ -37,8 +42,7 @@ def call(op, **q):
             return j["response"]["body"]["items"]["item"]
         except Exception as e:
             last = e
-            time.sleep(2)
-    print("실패:", op, str(last).replace(KEY, "***"), file=sys.stderr)
+    print("실패:", op, str(last).replace(KEY, "***"), file=sys.stderr, flush=True)
     return None
 
 now = datetime.now(KST)
