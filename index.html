@@ -105,6 +105,11 @@
   #wxNow .wxTemps .wxEb{color:#ffb74d}
   .wxLegend{font-size:.85em;color:#fff;text-align:right;padding:2px 0}
   .wxMsg{padding:30px 0;text-align:center}
+  #wxFav{display:flex;gap:6px;overflow-x:auto;margin:8px 0 2px;padding-bottom:2px}
+  #wxFav .fv{flex:none;border:0;border-radius:12px;padding:6px 10px;background:rgba(255,255,255,.14);color:#fff;font-size:inherit;text-align:center;line-height:1.3}
+  #wxFav .fv b{display:block;font-size:1.15em}
+  #wxFav .fv.on{outline:2px solid #ffb84d}
+  .wxTip{margin:6px 0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.1);line-height:1.45}
   .wxSrc{font-size:.8em;color:#9aa6c4;text-align:right}
 </style>
 </head>
@@ -144,7 +149,8 @@
   <div id="wxCard">
     <div id="wxHead"><span id="wxName"></span><button id="wxClose">닫기</button></div>
     <div id="wxSel"><select id="wxSido"><option>불러오는 중</option></select><select id="wxCity"></select><select id="wxTown"></select></div>
-    <div id="wxBtns"><button id="wxHere">📍 내 위치</button><button id="wxCross">지도 + 위치</button><button id="wxMap">지도에서 보기</button></div>
+    <div id="wxBtns"><button id="wxHere">📍 내 위치</button><button id="wxCross">지도 + 위치</button><button id="wxMap">지도에서 보기</button><button id="wxStar">☆ 즐겨찾기</button></div>
+    <div id="wxFav"></div>
     <div id="wxBody"></div>
   </div>
 </div>
@@ -686,6 +692,45 @@ async function loadOfficial(p){
     return best;
   }catch(e){ return null; }
 }
+// 체감온도: 추우면 바람 체감(기상청 공식식), 더우면 습도 반영(열지수)
+function feelsLike(T, ws, rh){
+  if(T == null) return null;
+  const v = (ws || 0) * 3.6;
+  if(T <= 10 && v >= 4.8){ const p = Math.pow(v, 0.16); return 13.12 + 0.6215*T - 11.37*p + 0.3965*p*T; }
+  if(T >= 27 && rh != null){
+    const F = T*9/5+32;
+    const hi = -42.379 + 2.04901523*F + 10.14333127*rh - 0.22475541*F*rh - 0.00683783*F*F - 0.05481717*rh*rh + 0.00122874*F*F*rh + 0.00085282*F*rh*rh - 0.00000199*F*F*rh*rh;
+    return Math.max(T, (hi-32)*5/9);
+  }
+  return T;
+}
+function outfit(f){
+  return f <= -8 ? "롱패딩·목도리·장갑·기모 바지" : f <= -2 ? "두꺼운 패딩·목도리·장갑" : f <= 4 ? "패딩이나 두꺼운 코트·히트텍" : f <= 9 ? "코트·니트·두꺼운 자켓" : f <= 14 ? "자켓·가디건·맨투맨" : f <= 19 ? "얇은 가디건·긴팔" : f <= 24 ? "긴팔 또는 얇은 셔츠" : f <= 28 ? "반팔·얇은 옷" : "아주 얇은 반팔 (더위 주의, 물 자주)";
+}
+// 즐겨찾기 (이 폰의 Chrome에만 저장)
+const FAV_DEFAULT = [{name:"병점1동",lat:37.2063,lon:127.0330},{name:"동탄4동",lat:37.1990,lon:127.0970},{name:"매탄3동",lat:37.2560,lon:127.0450}];
+let wxFav = FAV_DEFAULT;
+try{ const f = JSON.parse(localStorage.getItem("wxFav") || "null"); if(Array.isArray(f)) wxFav = f; }catch(e){}
+const saveFav = () => { try{ localStorage.setItem("wxFav", JSON.stringify(wxFav)); }catch(e){} };
+const shortName = n => n.split(" ").pop();
+const favIdx = p => wxFav.findIndex(f => Math.hypot((f.lat-p.lat)*111, (f.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180)) < 1);
+const favTemp = {};
+async function renderFav(){
+  const box = $("wxFav"); if(!box) return;
+  box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${f.name}<b>${favTemp[f.name] ?? "-"}</b></button>`).join("");
+  $("wxStar").textContent = favIdx(wxPlace) >= 0 ? "★ 즐겨찾기 해제" : "☆ 즐겨찾기";
+  box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:""}); });
+  await Promise.all(wxFav.map(async f => {
+    let t = null;
+    const lv = await loadLive(f);
+    if(lv && lv.km <= 6) t = lv.ta;
+    else{
+      try{ const j = await fetchJson("https://api.open-meteo.com/v1/forecast?latitude="+f.lat+"&longitude="+f.lon+"&current=temperature_2m&timezone=Asia%2FSeoul"); t = j.current.temperature_2m; }catch(e){}
+    }
+    if(t != null) favTemp[f.name] = Math.round(t) + "°";
+  }));
+  box.querySelectorAll(".fv").forEach(b => { const f = wxFav[+b.dataset.i]; b.innerHTML = `${f.name}<b>${favTemp[f.name] ?? "-"}</b>`; });
+}
 // 실시간 관측(기상청 AWS 매분자료): Cloudflare Worker가 인증키를 숨기고 전달
 async function loadLive(p){
   try{
@@ -736,12 +781,18 @@ async function loadWeather(){
       }
       return `${wxDeg(first(lo, dv(d,"temperature_2m_min",t)))} / ${wxDeg(first(hi, dv(d,"temperature_2m_max",t)))}`;
     };
+    const T0 = oNow != null ? oNow : first(oH(nowH), hv(kma,"temperature_2m",nowH), hv(ec,"temperature_2m",nowH));
+    const fl = feelsLike(T0, wind, humi);
+    const rainH = base.hourly.time.filter(t => t >= nowH).slice(0,12).filter(t => first(hv(kma,"precipitation",t), hv(ec,"precipitation",t)) >= 0.1);
+    const snowy = rainH.some(t => [71,73,75,77,85,86].includes(code(t)));
+    const tip = fl == null ? "" : `${outfit(fl)}.<br>${rainH.length ? (snowy ? "눈이" : "비가")+" 올 수 있어요 ("+(+rainH[0].slice(11,13))+"시쯤부터): "+(snowy ? "미끄럼 주의" : "우산 챙기세요") : "12시간 안에 비·눈 예보 없음: 우산 필요 없어요"}`;
     const kName = off ? "기상청 동네예보" : "기상청";
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(code(nowH), day(nowH))}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kma || off ? kT(nowH) : "-"}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
-        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
+        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
+      ${tip ? `<div class="wxTip">${tip}</div>` : ""}
       ${kma && ec ? "" : `<div class="wxMsg">${kma ? "ECMWF" : "기상청"} 값을 받지 못했어요</div>`}
       <div class="wxLegend">흰색 ${kName} · <span class="wxE">주황색 ECMWF</span></div>
       <div class="wxRow">${hours.map((t,n) => {
@@ -763,6 +814,7 @@ function choosePlace(place){
   wxPlace = place;
   try{ localStorage.setItem("wxPlace", JSON.stringify(place)); }catch(e){}
   loadWeather();
+  renderFav();
 }
 const wxOptions = (first, list) => `<option value="">${first}</option>` + list.map(([v,t]) => `<option value="${v}">${t}</option>`).join("");
 const byName = (a,b) => a[1].localeCompare(b[1],"ko");
@@ -786,7 +838,13 @@ function placeOf(f){
   const city = f.code.length > 5 ? KR.city.list.find(c => c.code === f.code.slice(0,5)) : null;
   return {name:(city ? city.name+" " : SIDO[f.code.slice(0,2)]+" ")+f.name, lat:f.at[0], lon:f.at[1], code:f.code};
 }
-$("wxOpen").onclick = () => { $("wx").hidden = false; loadWeather(); fillRegions(); };
+$("wxOpen").onclick = () => { $("wx").hidden = false; loadWeather(); fillRegions(); renderFav(); };
+$("wxStar").onclick = () => {
+  const i = favIdx(wxPlace);
+  if(i >= 0) wxFav.splice(i,1);
+  else wxFav.push({name:shortName(wxPlace.name), lat:wxPlace.lat, lon:wxPlace.lon});
+  saveFav(); renderFav();
+};
 $("wxClose").onclick = () => $("wx").hidden = true;
 $("wx").onclick = e => { if(e.target === $("wx")) $("wx").hidden = true; };
 $("wxSido").onchange = () => fillCities();
