@@ -1,8 +1,8 @@
-"""ECMWF·GFS 원본(GRIB2)을 받아 지도 이미지로 만듭니다."""
-import functools, json, math, os, signal, tempfile, time, urllib.parse, urllib.request
+"""ECMWF 원본(GRIB2)과 기상청 단기예보 격자를 받아 지도 이미지로 만듭니다."""
+import functools, json, math, os, re, signal, tempfile, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from PIL import Image, ImageDraw
 
 # 진행 상황이 로그에 바로 보이게 함
@@ -114,60 +114,176 @@ def new_model(name):
     return {"name": name, "frames": [], "temps": [[] for _ in CITIES]}
 
 
-# ---------- GFS (NOAA NOMADS, 1시간 간격) ----------
-def gfs_download(run, step, path):
-    query = {"dir": f"/gfs.{run:%Y%m%d}/{run:%H}/atmos",
-             "file": f"gfs.t{run:%H}z.pgrb2.0p25.f{step:03d}",
-             "var_PRATE": "on", "var_CSNOW": "on", "var_CAPE": "on", "var_UGRD": "on",
-             "var_VGRD": "on", "var_TMP": "on", "lev_surface": "on",
-             "lev_10_m_above_ground": "on", "lev_2_m_above_ground": "on"}
-    url = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?" + urllib.parse.urlencode(query)
+# ---------- 기상청 단기예보 격자 (5km, 1시간 간격, 한국 주변) ----------
+# 인증키는 Cloudflare Worker에만 있고, 여기서는 Worker를 거쳐 받음
+WORKER = "https://kma-live.leetolwj.workers.dev/"
+KST = timezone(timedelta(hours=9))
+NX, NY = 149, 253
+KMA_AREA = (31.4, 43.6, 123.0, 133.2, 1000)   # 남, 북, 서, 동, 그림 너비
+KMA_VARS = ["TMP", "PCP", "PTY", "SKY", "REH", "SNO", "UUU", "VVV"]
+
+
+def worker(query, timeout=40):
+    req = urllib.request.Request(WORKER + "?" + urllib.parse.urlencode(query),
+                                 headers={"User-Agent": "Mozilla/5.0 weather-map"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def kma_grid(var, base, when):
+    """값 하나를 (남→북, 서→동) 격자로. 자료가 없는 곳은 nan"""
+    last = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(url, timeout=120) as r:
-                body = r.read()
-            if not body.startswith(b"GRIB"):
-                raise IOError("GRIB 파일이 아닙니다")
-            with open(path, "wb") as f:
-                f.write(body)
-            time.sleep(1)
-            return
-        except Exception:
-            if attempt == 2:
-                raise
-            time.sleep(15)
+            text = worker({"grd": var, "tmfc": f"{base:%Y%m%d%H}", "tmef": f"{when:%Y%m%d%H}"})
+            body = "\n".join(l for l in text.splitlines() if not l.startswith("#"))
+            values = re.findall(r"-?\d+(?:\.\d+)?", body)
+            if len(values) != NX * NY:
+                raise ValueError(f"값 {len(values)}개: {text[:150]!r}")
+            a = np.array(values, dtype="float32").reshape(NY, NX)
+            a[a <= -90] = np.nan
+            return a
+        except Exception as error:
+            last = error
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"{var} {when:%d일 %H시}: {last!r}")
 
 
-def gfs_steps(offset):
-    """GFS는 120시간까지 1시간 간격, 그 뒤는 3시간 간격으로만 파일이 있음"""
-    end = offset + HOURS
-    if end > 120:
-        end = (end + 2) // 3 * 3
-    return [s for s in range(offset, end + 1) if s <= 120 or s % 3 == 0]
+def kma_xy(lat, lon):
+    """위도·경도 -> 격자 위치(0부터, 소수)"""
+    d = math.pi / 180
+    re_, s1, s2 = 6371.00877 / 5.0, 30 * d, 60 * d
+    tan = lambda x: np.tan(math.pi / 4 + x / 2)
+    sn = math.log(math.cos(s1) / math.cos(s2)) / math.log(tan(s2) / tan(s1))
+    sf = tan(s1) ** sn * math.cos(s1) / sn
+    ro = re_ * sf / tan(38 * d) ** sn
+    ra = re_ * sf / tan(np.asarray(lat) * d) ** sn
+    th = (np.asarray(lon) - 126) * d * sn
+    return ra * np.sin(th) + 42, ro - ra * np.cos(th) + 135
 
 
-def build_gfs(tmp):
-    base = NOW.replace(hour=NOW.hour // 6 * 6, minute=0, second=0, microsecond=0)
-    path = f"{tmp}/gfs.grib2"
-    for back in range(5):   # 가장 최근에 끝까지 올라온 예보 찾기
-        run = base - timedelta(hours=6 * back)
-        offset = int((NOW - run).total_seconds() // 3600)
+def kma_sample(a, x, y):
+    """격자 사이를 보간. 밖이거나 자료가 없으면 nan"""
+    inside = (x >= 0) & (x <= NX - 1) & (y >= 0) & (y <= NY - 1)
+    cx, cy = np.clip(x, 0, NX - 1.001), np.clip(y, 0, NY - 1.001)
+    i, j = cx.astype(int), cy.astype(int)
+    fx, fy = cx - i, cy - j
+    v = (a[j, i] * (1 - fx) + a[j, i + 1] * fx) * (1 - fy) + (a[j + 1, i] * (1 - fx) + a[j + 1, i + 1] * fx) * fy
+    return np.where(inside, v, np.nan)
+
+
+def kma_render(rain, snow, path):
+    s, n, w, e, width = KMA_AREA
+    merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+    top, bottom = merc(n), merc(s)
+    height = int(width * (top - bottom) / math.radians(e - w))
+    ys = top + (bottom - top) * (np.arange(height) + 0.5) / height
+    lats = np.degrees(2 * np.arctan(np.exp(ys)) - math.pi / 2)
+    lons = w + (e - w) * (np.arange(width) + 0.5) / width
+    x, y = kma_xy(lats[:, None], lons[None, :])
+    v = np.nan_to_num(kma_sample(rain, x, y))
+    is_snow = np.nan_to_num(kma_sample(snow, x, y)) > 0.5
+    img = np.zeros((height, width, 4), dtype=np.uint8)
+    for c in range(3):
+        img[..., c] = np.where(is_snow, np.interp(v, LEVELS, [p[c] for p in SNOW]),
+                               np.interp(v, LEVELS, [p[c] for p in RAIN]))
+    img[..., 3] = np.where(v >= 0.1, np.clip(150 + v * 50, 0, 225), 0)
+    Image.fromarray(img, "RGBA").quantize(255, method=Image.Quantize.FASTOCTREE).save(path, compress_level=6)
+
+
+def ints(a, scale=1):
+    """json에 넣을 정수 목록. 자료가 없으면 -999"""
+    return np.where(np.isnan(a), -999, np.rint(np.nan_to_num(a) * scale)).astype(int).ravel().tolist()
+
+
+def kma_upside_down(grid, when):
+    """격자가 남→북 순서가 맞는지 같은 시각의 동네예보와 비교"""
+    diff = [0, 0]
+    for lat, lon in ((37.57, 126.98), (35.18, 129.05), (33.45, 126.55), (37.75, 128.88)):
+        point = json.loads(worker({"fc": 1, "lat": lat, "lon": lon}))["hourly"].get(f"{when:%Y-%m-%dT%H}:00")
+        if point:
+            for n, g in enumerate((grid, grid[::-1])):
+                x, y = kma_xy(lat, lon)
+                v = g[int(y + .5), int(x + .5)]
+                diff[n] += 50 if np.isnan(v) else abs(float(v) - float(point["TMP"]))
+    print("KMA 방향 확인: 차이", diff)
+    return diff[1] + 3 < diff[0]
+
+
+def build_kma(tmp):
+    now = NOW.astimezone(KST).replace(minute=0, second=0, microsecond=0)
+    base = (NOW.astimezone(KST) - timedelta(minutes=20)).replace(minute=0, second=0, microsecond=0)
+    base -= timedelta(hours=(base.hour - 2) % 3)
+    for back in range(4):   # 가장 최근 발표부터 확인
+        first = max(now, base + timedelta(hours=1))
         try:
-            gfs_download(run, gfs_steps(offset)[-1], path)
+            probe = kma_grid("TMP", base, first)
             break
         except Exception as error:
-            print("GFS", run, "아직 없음:", error)
+            print("KMA", base, "아직 없음:", error)
+            base -= timedelta(hours=3)
     else:
-        raise RuntimeError("GFS 자료를 찾지 못했습니다")
-    model = new_model("gfs")
-    steps = gfs_steps(offset)
-    for step in steps:
-        gfs_download(run, step, path)
-        d = read_grib(path)
-        save_frame(model, f"{step:03d}", run + timedelta(hours=step), d["prate"] * 3600,
-                   d["csnow"], d["cape"], d["10u"], d["10v"], d["2t"])
-        print(f"GFS {steps.index(step) + 1}/{len(steps)}")
-    model["run"] = f"{run:%m/%d %H}UTC"
+        raise RuntimeError("기상청 격자를 받지 못했습니다")
+    try:
+        flip = kma_upside_down(probe, first)
+    except Exception as error:
+        print("KMA 방향 확인을 건너뜀:", repr(error))
+        flip = False
+
+    # 17·20·23시 발표는 4일 뒤 0시, 나머지는 3일 뒤 0시까지 나옴
+    end = base.replace(hour=0) + timedelta(days=4 if base.hour >= 17 else 3)
+    whens = [first + timedelta(hours=h) for h in range(int((end - first).total_seconds() // 3600) + 1)]
+    folder = f"{OUT}/data/kma"
+    os.makedirs(folder, exist_ok=True)
+    model = {"name": "kma", "frames": [], "temps": [[] for _ in CITIES]}
+    s, n, w, e, _ = KMA_AREA
+    lats, lons = np.arange(s, n, 0.25), np.arange(w, e, 0.25)   # 바람은 0.25도 간격
+    wx, wy = kma_xy(lats[:, None], lons[None, :])
+    rains, missed = {}, 0
+
+    def fetch(when):
+        try:
+            with ThreadPoolExecutor(4) as ex:
+                return dict(zip(KMA_VARS, ex.map(lambda var: kma_grid(var, base, when), KMA_VARS)))
+        except Exception as error:
+            print("KMA 건너뜀:", error)
+            return None
+
+    with ThreadPoolExecutor(2) as hours:
+        for when, d in zip(whens, hours.map(fetch, whens)):
+            if d is None or np.isnan(d["TMP"]).all():
+                missed += 1
+                continue
+            if flip:
+                d = {k: a[::-1] for k, a in d.items()}
+            land = ~np.isnan(d["TMP"])
+            for k in ("PCP", "SNO"):   # 음수는 비·눈 없음으로 처리
+                d[k] = np.where(land, np.maximum(np.nan_to_num(d[k]), 0), np.nan)
+            rains[when] = d["PCP"]
+            before = [rains.get(when - timedelta(hours=h)) for h in (1, 2)]
+            total = None if any(b is None for b in before) else d["PCP"] + before[0] + before[1]
+            rain = np.where(np.nan_to_num(d["PTY"]) > 0, np.maximum(np.nan_to_num(d["PCP"]), 0.1), np.nan_to_num(d["PCP"]))
+            key = f"{when:%d%H}"
+            JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k.png"))
+            u, v = np.nan_to_num(kma_sample(d["UUU"], wx, wy)), np.nan_to_num(kma_sample(d["VVV"], wx, wy))
+            with open(f"{folder}/{key}_wind.json", "w") as f:
+                json.dump({"lat0": s, "lon0": w, "step": 0.25, "u": np.round(u, 1).tolist(), "v": np.round(v, 1).tolist()},
+                          f, separators=(",", ":"))
+            with open(f"{folder}/{key}_grid.json", "w") as f:   # + 위치와 지역 이름에 쓰는 값
+                json.dump({"t": ints(d["TMP"], 10), "r": ints(d["PCP"], 10), "r3": None if total is None else ints(total, 10),
+                           "p": ints(d["PTY"]), "k": ints(d["SKY"]), "h": ints(d["REH"]), "s": ints(d["SNO"], 10),
+                           "u": ints(d["UUU"], 10), "v": ints(d["VVV"], 10)}, f, separators=(",", ":"))
+            for (name, lat, lon), series in zip(CITIES, model["temps"]):
+                x, y = kma_xy(lat, lon)
+                t = float(d["TMP"][int(y + .5), int(x + .5)]) if 0 <= x < NX - 1 and 0 <= y < NY - 1 else math.nan
+                series.append(None if math.isnan(t) else round(t))
+            model["frames"].append({"t": int(when.timestamp() * 1000), "id": key})
+            if len(model["frames"]) % 12 == 0:
+                print(f"KMA {len(model['frames'])}/{len(whens)}")
+    if len(model["frames"]) < 12:
+        raise RuntimeError(f"받은 시간이 너무 적음: {len(model['frames'])}/{len(whens)}")
+    print("KMA 받은 시간", len(model["frames"]), "빠진 시간", missed)
+    model["run"] = f"{base.day}일 {base.hour}시"
     return model
 
 
@@ -256,7 +372,7 @@ def main():
     started = time.time()
     models = {}
     with tempfile.TemporaryDirectory() as tmp:
-        for name, build in (("ecmwf", build_ecmwf), ("gfs", build_gfs)):
+        for name, build in (("ecmwf", build_ecmwf), ("kma", build_kma)):
             try:
                 print(name, "시작")
                 models[name] = build(tmp)
@@ -264,9 +380,10 @@ def main():
                     JOBS.pop(0).result()
                 print(name, "완료", int((time.time() - started) / 60), "분 경과")
             except Exception as error:
+                JOBS.clear()
                 print(name, "실패:", repr(error))
-    if len(models) < 2:   # 하나라도 실패하면 이전 화면을 그대로 둠
-        raise SystemExit("일부 모델을 만들지 못했습니다")
+    if "ecmwf" not in models:   # 실패하면 이전 화면을 그대로 둠
+        raise SystemExit("ECMWF 지도를 만들지 못했습니다")
     with open(f"{OUT}/data/meta.json", "w", encoding="utf-8") as f:
         json.dump({"made": int(NOW.timestamp() * 1000), "cities": CITIES, "models": models},
                   f, ensure_ascii=False)

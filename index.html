@@ -123,7 +123,7 @@
   <div id="top">
     <button id="wxOpen">날씨 확인</button>
     <button data-m="ecmwf" class="on">ECMWF</button>
-    <button data-m="gfs">GFS</button>
+    <button data-m="kma">기상청</button>
     <button id="home">한국</button>
     <button id="reload">새로고침</button>
     <button id="arrowBtn">화면 설정</button>
@@ -176,7 +176,7 @@ function setTiles(big){
   if(tiles) tiles.remove();
   // 크게 보기: 타일을 2배로 늘려 지명 글씨를 키움
   tiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-    Object.assign({attribution:"© OpenStreetMap · ECMWF(CC BY 4.0) · NOAA · Open-Meteo"},
+    Object.assign({attribution:"© OpenStreetMap · ECMWF(CC BY 4.0) · 기상청 · Open-Meteo"},
       big ? {tileSize:512, zoomOffset:-1} : {})).addTo(map);
 }
 const labels = L.layerGroup().addTo(map);
@@ -193,8 +193,9 @@ function around(){
   return {i, j, mix: j === i ? 0 : Math.max(0, Math.min(1, (t-f[i].t)/(f[j].t-f[i].t)))};
 }
 const layers = [];
-const AREAS = {w:[[-80,-180],[80,180]], a:[[15,100],[55,160]]};
+const AREAS = {w:[[-80,-180],[80,180]], a:[[15,100],[55,160]], k:[[31.4,123],[43.6,133.2]]};
 function region(){
+  if(model === "kma") return "k";
   const b = map.getBounds();
   return map.getZoom() >= 4 && b.getSouth() >= 10 && b.getNorth() <= 60 && b.getWest() >= 95 && b.getEast() <= 165 ? "a" : "w";
 }
@@ -228,8 +229,56 @@ async function loadWind(i){
     if(key === windKey) winds = d;
   }catch(e){ windKey = ""; }
 }
+// ---------- 기상청 단기예보 격자 (5km, 한국 주변) ----------
+const kmaGrids = {};
+function kmaCell(lat, lon){   // 위도·경도 -> 격자 번호. 범위 밖이면 -1
+  const d = Math.PI/180, R = 6371.00877/5, T = a => Math.tan(Math.PI/4 + a*d/2);
+  const sn = Math.log(Math.cos(30*d)/Math.cos(60*d))/Math.log(T(60)/T(30)), sf = Math.pow(T(30),sn)*Math.cos(30*d)/sn;
+  const ro = R*sf/Math.pow(T(38),sn), ra = R*sf/Math.pow(T(lat),sn), th = (wrapLon(lon)-126)*d*sn;
+  const x = Math.floor(ra*Math.sin(th)+42.5), y = Math.floor(ro-ra*Math.cos(th)+135.5);
+  return x < 0 || y < 0 || x > 148 || y > 252 ? -1 : y*149+x;
+}
+const kmaFrame = () => meta.models.kma.frames[around().i];
+async function loadKmaGrid(){
+  const id = kmaFrame().id, key = id+"_"+meta.made;
+  if(!kmaGrids[key]){
+    const g = await fetchJson(`data/kma/${id}_grid.json?v=${meta.made}`, 20000);
+    const old = Object.keys(kmaGrids); if(old.length > 6) delete kmaGrids[old[0]];
+    kmaGrids[key] = g;
+  }
+  return kmaGrids[key];
+}
+const kmaGrid = () => kmaGrids[kmaFrame().id+"_"+meta.made];
+let kmaTimer = null, kmaError = "";
+function wantKmaGrid(){   // 시간을 움직이는 동안은 기다렸다가 멈추면 받음
+  clearTimeout(kmaTimer);
+  if(model !== "kma" || !meta || kmaGrid()) return;
+  kmaTimer = setTimeout(async () => {
+    try{ await loadKmaGrid(); kmaError = ""; }catch(e){ kmaError = e.message; }
+    if(model === "kma"){ showSpot(); drawKrLabels(); }
+  }, 250);
+}
+function showKmaSpot(){
+  const g = kmaGrid(), c = map.getCenter(), n = kmaCell(c.lat, c.lng);
+  if(!g){ $("info").textContent = kmaError ? "지점 정보 실패: "+kmaError : "지점 정보 불러오는 중..."; return; }
+  const val = (k, s=10) => n < 0 || !g[k] || g[k][n] === -999 ? null : g[k][n]/s;
+  if(val("t") == null){ $("info").innerHTML = "기상청 단기예보가 없는 곳이에요.<br>한국 주변으로 옮기거나 ECMWF를 눌러주세요."; return; }
+  const p = val("p",1), k = val("k",1), u = val("u") ?? 0, v = val("v") ?? 0;
+  const sky = p === 3 ? "❄️ 눈" : p === 2 ? "🌨️ 비/눈" : p === 4 ? "🌦️ 소나기" : p > 0 ? "🌧️ 비" : k === 4 ? "☁️ 흐림" : k === 3 ? "⛅ 구름 많음" : k === 1 ? "☀️ 맑음" : "🌂 비 없음";
+  const deg = (Math.atan2(-u,-v)*180/Math.PI+360)%360;
+  $("info").innerHTML = `<b>${sky} · ${num(val("r"),1," mm/h")}</b><br>`
+    + `지난 3시간 합계 ${num(val("r3"),1," mm")}<br>`
+    + `기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")} · 눈 ${num(val("s"),1," cm")}<br>`
+    + `바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")} · 위도 ${c.lat.toFixed(2)}, 경도 ${wrapLon(c.lng).toFixed(2)}`;
+}
 // 2.5도 격자(북위 90도, 서경 180도부터)에서 바람 값 읽기
 function windAt(grid,lat,lng){
+  if(winds.step){   // 기상청: 한국 주변만, 남서쪽 끝부터 0.25도 간격
+    const y = (lat-winds.lat0)/winds.step, x = (wrapLon(lng)-winds.lon0)/winds.step, j = Math.floor(y), i = Math.floor(x);
+    if(j < 0 || i < 0 || j > grid.length-2 || i > grid[0].length-2) return 0;
+    const fy = y-j, fx = x-i;
+    return (grid[j][i]*(1-fx)+grid[j][i+1]*fx)*(1-fy) + (grid[j+1][i]*(1-fx)+grid[j+1][i+1]*fx)*fy;
+  }
   const y = (90-lat)/2.5, x = (wrapLon(lng)+180)/2.5;
   const j = Math.max(0, Math.min(grid.length-2, Math.floor(y))), n = grid[0].length, i = Math.floor(x)%n, fy = y-j, fx = x-Math.floor(x);
   return (grid[j][i]*(1-fx)+grid[j][(i+1)%n]*fx)*(1-fy) + (grid[j+1][i]*(1-fx)+grid[j+1][(i+1)%n]*fx)*fy;
@@ -242,7 +291,7 @@ function drawCities(){
   meta.cities.forEach(([name,lat,lon],n) => {
     if(krCovers(lat,lon)) return;
     L.marker([lat,lon],{interactive:false, icon:L.divIcon({className:"city", iconSize:[90,32],
-      html:`${name}<br>${meta.models[model].temps[n][i]}°`})}).addTo(labels);
+      html:meta.models[model].temps[n][i] == null ? name : `${name}<br>${meta.models[model].temps[n][i]}°`})}).addTo(labels);
   });
 }
 // + 위치의 예보
@@ -254,6 +303,7 @@ const num = (v,d,unit) => v == null ? "-" : v.toFixed(d) + unit;
 // 지도 이미지의 + 위치 색을 읽어 mm/h 값으로 바꿈
 function showSpot(){
   if(!meta) return;
+  if(model === "kma"){ showKmaSpot(); return; }
   const s = spot;
   if(!s){ if(spotError) $("info").textContent = "지점 정보 실패: " + spotError; return; }
   const h = s.h, when = new Date(start + Math.round(pos)*HOUR + 9*HOUR).toISOString().slice(0,16), i = h.time.indexOf(when);
@@ -266,12 +316,13 @@ function showSpot(){
     + `바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")} · 위도 ${s.lat}, 경도 ${s.lon}`;
 }
 async function loadSpot(){
+  if(model === "kma"){ showSpot(); wantKmaGrid(); return; }
   const id = ++spotRequest, m = model, c = map.getCenter();
   const lat = c.lat.toFixed(2), lon = wrapLon(c.lng).toFixed(2), key = m+lat+","+lon;
   try{
     if(!spots[key] || Date.now()-spots[key].at >= FRESH){
       const d = await fetchJson("https://api.open-meteo.com/v1/forecast"
-        + `?latitude=${lat}&longitude=${lon}&models=${m === "gfs" ? "gfs_seamless" : "ecmwf_ifs"}`
+        + `?latitude=${lat}&longitude=${lon}&models=ecmwf_ifs`
         + "&hourly=precipitation,snowfall,weather_code,temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m"
         + "&forecast_days=7&wind_speed_unit=ms&timezone=Asia%2FSeoul");
       spots[key] = {h:d.hourly, lat, lon, at:Date.now()};
@@ -298,10 +349,10 @@ function update(){
   const k = Math.round(pos), d = kst(k);
   $("now").textContent = `${d.getUTCMonth()+1}월 ${d.getUTCDate()}일 (${weekday(d)}) ${String(d.getUTCHours()).padStart(2,"0")}:00`;
   if(k !== labelHour){ labelHour = k; drawCities(); drawPlaces(); drawKrLabels(); clearTimeout(krTimer); krTimer = setTimeout(loadKrTemps, 900); }
-  showSpot(); paint();
+  showSpot(); wantKmaGrid(); paint();
 }
-// 두 모델이 모두 가진 시간까지만 이동
-const HOURS = () => Math.floor((Math.min(...Object.values(meta.models).map(m => m.frames[m.frames.length-1].t))-start)/HOUR);
+// 고른 자료가 가진 시간까지만 이동 (ECMWF 약 5일, 기상청 약 3일)
+const HOURS = () => { const f = meta.models[model].frames; return Math.max(0, Math.floor((f[f.length-1].t-start)/HOUR)); };
 
 // 바람 흐름
 let dots = [];
@@ -368,7 +419,7 @@ async function loadLand(){
     opt.simple = false; setBase(); $("simple").checked = false;
   }finally{ loadingLand = false; }
 }
-const CREDIT = "ECMWF(CC BY 4.0) · NOAA · Open-Meteo · Natural Earth · 통계청";
+const CREDIT = "ECMWF(CC BY 4.0) · 기상청 · Open-Meteo · Natural Earth · 통계청";
 function setBase(){
   document.body.classList.toggle("simple", opt.simple);
   map.attributionControl.removeAttribution(CREDIT);
@@ -494,6 +545,11 @@ function drawKrLabels(){
   if(!meta) return;
   const when = new Date(start + Math.round(pos)*HOUR + 9*HOUR).toISOString().slice(0,16);
   for(const f of krPicked){
+    if(model === "kma"){
+      const g = kmaGrid(), n = kmaCell(f.at[0], f.at[1]), v = g && n >= 0 && g.t[n] !== -999 ? `<br>${Math.round(g.t[n]/10)}°` : "";
+      L.marker(f.at,{interactive:false, icon:L.divIcon({className:"place", iconSize:[120,36], html:f.name+v})}).addTo(krLabels);
+      continue;
+    }
     const t = krTemps[model+f.code], i = t ? t.time.indexOf(when) : -1;
     const temp = i >= 0 && t.temp[i] != null ? `<br>${Math.round(t.temp[i])}°` : "";
     L.marker(f.at,{interactive:false, icon:L.divIcon({className:"place", iconSize:[120,36], html:f.name+temp})}).addTo(krLabels);
@@ -501,13 +557,14 @@ function drawKrLabels(){
 }
 // 보이는 이름들의 기온을 한 번에 요청
 async function loadKrTemps(){
+  if(model === "kma"){ wantKmaGrid(); return; }
   const m = model, id = ++krRequest;
   const need = krPicked.filter(f => !krTemps[m+f.code] || Date.now()-krTemps[m+f.code].at > FRESH);
   if(!need.length) return;
   try{
     const d = await fetchJson("https://api.open-meteo.com/v1/forecast"
       + `?latitude=${need.map(f => f.at[0].toFixed(3))}&longitude=${need.map(f => f.at[1].toFixed(3))}`
-      + `&models=${m === "gfs" ? "gfs_seamless" : "ecmwf_ifs"}&hourly=temperature_2m&forecast_days=7&timezone=Asia%2FSeoul`);
+      + `&models=ecmwf_ifs&hourly=temperature_2m&forecast_days=7&timezone=Asia%2FSeoul`);
     (need.length > 1 ? d : [d]).forEach((x,n) => krTemps[m+need[n].code] = {time:x.hourly.time, temp:x.hourly.temperature_2m, at:Date.now()});
     if(id === krRequest) drawKrLabels();
   }catch(e){}   // 기온을 못 받아도 이름은 그대로 표시
@@ -611,6 +668,7 @@ async function load(){
     const next = await fetchJson("data/meta.json?t="+Date.now());
     const selected = meta ? start + pos*HOUR : Date.now();
     meta = next;
+    if(!meta.models[model]) pickModel("ecmwf");
     drawPlaces();
     start = Math.floor(Date.now()/HOUR)*HOUR;
     pos = Math.max(0, (selected-start)/HOUR);
@@ -621,7 +679,8 @@ async function load(){
   }
 }
 function status(){
-  $("status").textContent = `${model.toUpperCase()} 원본 · ${meta.models[model].run} 예보 · 한국 시각`;
+  $("status").textContent = model === "kma" ? `기상청 단기예보 · ${meta.models.kma.run} 발표 · 한국 주변만`
+    : `ECMWF 원본 · ${meta.models[model].run} 예보 · 한국 시각`;
 }
 
 function resize(){
@@ -643,10 +702,18 @@ $("play").onclick = () => {
     $("scroll").scrollLeft = pos*PX; update();
   }, 100);
 };
+function pickModel(name){
+  model = name;
+  document.querySelectorAll("[data-m]").forEach(x => x.classList.toggle("on", x.dataset.m === name));
+}
 document.querySelectorAll("[data-m]").forEach(b => b.onclick = () => {
-  stop(); model = b.dataset.m;
-  document.querySelectorAll("[data-m]").forEach(x => x.classList.toggle("on", x === b));
-  windKey = ""; winds = null; labelHour = -1; resetWind(); moveSpot(); update(); if(meta) status();
+  if(meta && !meta.models[b.dataset.m]){ $("status").textContent = "기상청 지도를 아직 못 받았어요. 다음 갱신 때 다시 시도해요"; return; }
+  stop(); pickModel(b.dataset.m);
+  windKey = ""; winds = null; labelHour = -1; resetWind(); moveSpot();
+  if(!meta) return;
+  pos = Math.min(pos, HOURS());
+  buildStrip(); update(); status();
+  if(model === "kma" && map.getZoom() < 6) map.setView([36.2,127.8], 6);   // 한국만 있는 자료라 한국으로 이동
 });
 $("home").onclick = () => map.setView([36,127],5);
 $("reload").onclick = () => { load(); moveSpot(); };
