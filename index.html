@@ -266,9 +266,11 @@ function showKmaSpot(){
   const p = val("p",1), k = val("k",1), u = val("u") ?? 0, v = val("v") ?? 0;
   const sky = p === 3 ? "❄️ 눈" : p === 2 ? "🌨️ 비/눈" : p === 4 ? "🌦️ 소나기" : p > 0 ? "🌧️ 비" : k === 4 ? "☁️ 흐림" : k === 3 ? "⛅ 구름 많음" : k === 1 ? "☀️ 맑음" : "🌂 비 없음";
   const deg = (Math.atan2(-u,-v)*180/Math.PI+360)%360;
-  $("info").innerHTML = `<b>${sky} · ${num(val("r"),1," mm/h")}</b><br>`
-    + `지난 3시간 합계 ${num(val("r3"),1," mm")}<br>`
-    + `기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")} · 눈 ${num(val("s"),1," cm")}<br>`
+  // 눈이 올 때는 물의 양(mm) 대신 1시간에 쌓이는 높이(cm)를 크게 보여줌
+  const s = val("s"), amount = p === 3 ? (s > 0 ? num(s,1," cm/h") : "아주 약함") : num(val("r"),1," mm/h") + (p === 2 ? ` · 눈 ${num(s,1," cm/h")}` : "");
+  $("info").innerHTML = `<b>${sky} · ${amount}</b><br>`
+    + `지난 3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}<br>`
+    + `기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")}<br>`
     + `바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")} · 위도 ${c.lat.toFixed(2)}, 경도 ${wrapLon(c.lng).toFixed(2)}`;
 }
 // 2.5도 격자(북위 90도, 서경 180도부터)에서 바람 값 읽기

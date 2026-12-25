@@ -230,16 +230,16 @@ def build_kma(tmp):
         print("KMA 방향 확인을 건너뜀:", repr(error))
         flip = False
 
-    # 17·20·23시 발표는 4일 뒤 0시, 나머지는 3일 뒤 0시까지 나옴
+    # 그 뒤 하루(연장기간)는 강수량·눈이 실제 양이 아닌 코드값이라 쓰지 않음
     end = base.replace(hour=0) + timedelta(days=4 if base.hour >= 17 else 3)
-    whens = [first + timedelta(hours=h) for h in range(int((end - first).total_seconds() // 3600) + 1)]
+    whens = [first + timedelta(hours=h) for h in range(int((end - first).total_seconds() // 3600))]
     folder = f"{OUT}/data/kma"
     os.makedirs(folder, exist_ok=True)
     model = {"name": "kma", "frames": [], "temps": [[] for _ in CITIES]}
     s, n, w, e, _ = KMA_AREA
     lats, lons = np.arange(s, n, 0.25), np.arange(w, e, 0.25)   # 바람은 0.25도 간격
     wx, wy = kma_xy(lats[:, None], lons[None, :])
-    rains, missed = {}, 0
+    rains, snows, missed = {}, {}, 0
 
     def fetch(when):
         try:
@@ -259,10 +259,14 @@ def build_kma(tmp):
             land = ~np.isnan(d["TMP"])
             for k in ("PCP", "SNO"):   # 음수는 비·눈 없음으로 처리
                 d[k] = np.where(land, np.maximum(np.nan_to_num(d[k]), 0), np.nan)
-            rains[when] = d["PCP"]
-            before = [rains.get(when - timedelta(hours=h)) for h in (1, 2)]
-            total = None if any(b is None for b in before) else d["PCP"] + before[0] + before[1]
-            rain = np.where(np.nan_to_num(d["PTY"]) > 0, np.maximum(np.nan_to_num(d["PCP"]), 0.1), np.nan_to_num(d["PCP"]))
+            rains[when], snows[when] = d["PCP"], d["SNO"]
+            def last3(series):
+                got = [series.get(when - timedelta(hours=h)) for h in (0, 1, 2)]
+                return None if any(g is None for g in got) else ints(sum(got), 10)
+            # 눈은 강수량이 0으로 오므로 신적설로 색을 칠함 (눈 1cm를 물 1mm로 계산)
+            rain, fresh, kind = (np.nan_to_num(d[k]) for k in ("PCP", "SNO", "PTY"))
+            rain = np.where((kind == 2) | (kind == 3), np.maximum(rain, fresh), rain)
+            rain = np.where(kind > 0, np.maximum(rain, 0.1), rain)
             key = f"{when:%d%H}"
             JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k.png"))
             u, v = np.nan_to_num(kma_sample(d["UUU"], wx, wy)), np.nan_to_num(kma_sample(d["VVV"], wx, wy))
@@ -270,7 +274,7 @@ def build_kma(tmp):
                 json.dump({"lat0": s, "lon0": w, "step": 0.25, "u": np.round(u, 1).tolist(), "v": np.round(v, 1).tolist()},
                           f, separators=(",", ":"))
             with open(f"{folder}/{key}_grid.json", "w") as f:   # + 위치와 지역 이름에 쓰는 값
-                json.dump({"t": ints(d["TMP"], 10), "r": ints(d["PCP"], 10), "r3": None if total is None else ints(total, 10),
+                json.dump({"t": ints(d["TMP"], 10), "r": ints(d["PCP"], 10), "r3": last3(rains), "s3": last3(snows),
                            "p": ints(d["PTY"]), "k": ints(d["SKY"]), "h": ints(d["REH"]), "s": ints(d["SNO"], 10),
                            "u": ints(d["UUU"], 10), "v": ints(d["VVV"], 10)}, f, separators=(",", ":"))
             for (name, lat, lon), series in zip(CITIES, model["temps"]):
