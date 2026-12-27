@@ -238,7 +238,9 @@ function kmaCell(lat, lon){   // 위도·경도 -> 격자 번호. 범위 밖이�
   const x = Math.floor(ra*Math.sin(th)+42.5), y = Math.floor(ro-ra*Math.cos(th)+135.5);
   return x < 0 || y < 0 || x > 148 || y > 252 ? -1 : y*149+x;
 }
-const kmaFrame = () => meta.models.kma.frames[around().i];
+// 화면에 적힌 시각(정시로 반올림)과 같은 시간의 자료. 빠졌으면 바로 앞 시간
+const shownTime = () => start + Math.round(pos)*HOUR;
+const kmaFrame = () => meta.models.kma.frames.filter(f => f.t <= shownTime()).pop() || meta.models.kma.frames[0];
 async function loadKmaGrid(){
   const id = kmaFrame().id, key = id+"_"+meta.made;
   if(!kmaGrids[key]){
@@ -269,7 +271,7 @@ function showKmaSpot(){
   // 눈이 올 때는 물의 양(mm) 대신 1시간에 쌓이는 높이(cm)를 크게 보여줌
   const s = val("s"), amount = p === 3 ? (s > 0 ? num(s,1," cm/h") : "아주 약함") : num(val("r"),1," mm/h") + (p === 2 ? ` · 눈 ${num(s,1," cm/h")}` : "");
   // 이 시간의 자료가 빠져 앞 시간 값을 보여줄 때는 알려줌
-  const gap = Math.round((start + Math.round(pos)*HOUR - kmaFrame().t)/HOUR);
+  const gap = Math.round((shownTime() - kmaFrame().t)/HOUR);
   const note = gap > 0 ? `<small>이 시간 자료가 없어 ${gap}시간 전 값이에요</small><br>` : "";
   $("info").innerHTML = `<b>${sky} · ${amount}</b><br>${note}`
     + `지난 3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}<br>`

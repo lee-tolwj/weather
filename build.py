@@ -183,7 +183,8 @@ def kma_render(rain, snow, path):
     lons = w + (e - w) * (np.arange(width) + 0.5) / width
     x, y = kma_xy(lats[:, None], lons[None, :])
     v = np.nan_to_num(kma_sample(rain, x, y))
-    is_snow = np.nan_to_num(kma_sample(snow, x, y)) > 0.5
+    wet = kma_sample((rain > 0).astype("float32"), x, y)   # 눈구름 가장자리가 비 색으로 칠해지지 않게 비율로 판단
+    is_snow = np.nan_to_num(kma_sample(snow, x, y)) > 0.5 * np.nan_to_num(wet)
     img = np.zeros((height, width, 4), dtype=np.uint8)
     for c in range(3):
         img[..., c] = np.where(is_snow, np.interp(v, LEVELS, [p[c] for p in SNOW]),
