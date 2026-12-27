@@ -268,7 +268,10 @@ function showKmaSpot(){
   const deg = (Math.atan2(-u,-v)*180/Math.PI+360)%360;
   // 눈이 올 때는 물의 양(mm) 대신 1시간에 쌓이는 높이(cm)를 크게 보여줌
   const s = val("s"), amount = p === 3 ? (s > 0 ? num(s,1," cm/h") : "아주 약함") : num(val("r"),1," mm/h") + (p === 2 ? ` · 눈 ${num(s,1," cm/h")}` : "");
-  $("info").innerHTML = `<b>${sky} · ${amount}</b><br>`
+  // 이 시간의 자료가 빠져 앞 시간 값을 보여줄 때는 알려줌
+  const gap = Math.round((start + Math.round(pos)*HOUR - kmaFrame().t)/HOUR);
+  const note = gap > 0 ? `<small>이 시간 자료가 없어 ${gap}시간 전 값이에요</small><br>` : "";
+  $("info").innerHTML = `<b>${sky} · ${amount}</b><br>${note}`
     + `지난 3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}<br>`
     + `기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")}<br>`
     + `바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")} · 위도 ${c.lat.toFixed(2)}, 경도 ${wrapLon(c.lng).toFixed(2)}`;
@@ -665,9 +668,24 @@ async function fetchJson(url, ms){
   if(!res.ok) throw new Error(res.status === 429 ? "요청 한도 초과, 잠시 후 다시" : "서버 응답 " + res.status);
   return res.json();
 }
+// 인터넷이 잠깐 끊겨 실패하면 저절로 다시 받음
+let netFails = 0, netTimer = null;
+function recover(){
+  clearTimeout(netTimer);
+  for(const k in liveMem) if(!liveMem[k].j) delete liveMem[k];
+  load(); loadSpot();
+  if(!$("wx").hidden){ loadWeather(); renderFav(); }
+}
+function retryLater(){
+  clearTimeout(netTimer);
+  if(netFails < 6) netTimer = setTimeout(recover, [3,6,12,30,60,60][netFails++]*1000);
+}
+addEventListener("online", () => { netFails = 0; recover(); });
+document.addEventListener("visibilitychange", () => { if(!document.hidden && netFails){ netFails = 0; recover(); } });
 async function load(){
   try{
-    const next = await fetchJson("data/meta.json?t="+Date.now());
+    const next = await fetchJson("data/meta.json?t="+Date.now(), 15000);
+    netFails = 0; clearTimeout(netTimer);
     const selected = meta ? start + pos*HOUR : Date.now();
     meta = next;
     if(!meta.models[model]) pickModel("ecmwf");
@@ -677,7 +695,8 @@ async function load(){
     windKey = ""; labelHour = -1;
     buildStrip(); update(); status();
   }catch(e){
-    $("status").textContent = "불러오기 실패: " + e.message;
+    $("status").textContent = netFails < 6 ? "인터넷 연결이 불안정해요. 다시 받는 중..." : "불러오기 실패: 새로고침을 눌러주세요";
+    retryLater();
   }
 }
 function status(){

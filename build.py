@@ -118,6 +118,7 @@ def new_model(name):
 # 인증키는 Cloudflare Worker에만 있고, 여기서는 Worker를 거쳐 받음
 WORKER = "https://kma-live.leetolwj.workers.dev/"
 KST = timezone(timedelta(hours=9))
+PAUSE = 20
 NX, NY = 149, 253
 KMA_AREA = (31.4, 43.6, 123.0, 133.2, 1000)   # 남, 북, 서, 동, 그림 너비
 KMA_VARS = ["TMP", "PCP", "PTY", "SKY", "REH", "SNO", "UUU", "VVV"]
@@ -130,10 +131,10 @@ def worker(query, timeout=40):
         return r.read().decode("utf-8", "replace")
 
 
-def kma_grid(var, base, when):
+def kma_grid(var, base, when, tries=3):
     """값 하나를 (남→북, 서→동) 격자로. 자료가 없는 곳은 nan"""
     last = None
-    for attempt in range(3):
+    for attempt in range(tries):
         try:
             text = worker({"grd": var, "tmfc": f"{base:%Y%m%d%H}", "tmef": f"{when:%Y%m%d%H}"})
             body = "\n".join(l for l in text.splitlines() if not l.startswith("#"))
@@ -232,6 +233,7 @@ def build_kma(tmp):
 
     # 그 뒤 하루(연장기간)는 강수량·눈이 실제 양이 아닌 코드값이라 쓰지 않음
     end = base.replace(hour=0) + timedelta(days=4 if base.hour >= 17 else 3)
+    first = max(now - timedelta(hours=2), base + timedelta(hours=1))   # 3시간 합계용으로 2시간 전부터
     whens = [first + timedelta(hours=h) for h in range(int((end - first).total_seconds() // 3600))]
     folder = f"{OUT}/data/kma"
     os.makedirs(folder, exist_ok=True)
@@ -241,49 +243,69 @@ def build_kma(tmp):
     wx, wy = kma_xy(lats[:, None], lons[None, :])
     rains, snows, missed = {}, {}, 0
 
-    def fetch(when):
-        try:
-            with ThreadPoolExecutor(4) as ex:
-                return dict(zip(KMA_VARS, ex.map(lambda var: kma_grid(var, base, when), KMA_VARS)))
-        except Exception as error:
-            print("KMA 건너뜀:", error)
-            return None
+    # 값마다 따로 받고, 실패한 것만 모아 점점 천천히 다시 받음
+    got = {}
+    todo = [(when, var) for when in whens for var in KMA_VARS]
+    stop = time.time() + 50 * 60
 
-    with ThreadPoolExecutor(2) as hours:
-        for when, d in zip(whens, hours.map(fetch, whens)):
-            if d is None or np.isnan(d["TMP"]).all():
-                missed += 1
-                continue
-            if flip:
-                d = {k: a[::-1] for k, a in d.items()}
-            land = ~np.isnan(d["TMP"])
-            for k in ("PCP", "SNO"):   # 음수는 비·눈 없음으로 처리
-                d[k] = np.where(land, np.maximum(np.nan_to_num(d[k]), 0), np.nan)
-            rains[when], snows[when] = d["PCP"], d["SNO"]
-            def last3(series):
-                got = [series.get(when - timedelta(hours=h)) for h in (0, 1, 2)]
-                return None if any(g is None for g in got) else ints(sum(got), 10)
-            # 눈은 강수량이 0으로 오므로 신적설로 색을 칠함 (눈 1cm를 물 1mm로 계산)
-            rain, fresh, kind = (np.nan_to_num(d[k]) for k in ("PCP", "SNO", "PTY"))
-            rain = np.where((kind == 2) | (kind == 3), np.maximum(rain, fresh), rain)
-            rain = np.where(kind > 0, np.maximum(rain, 0.1), rain)
-            key = f"{when:%d%H}"
-            JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k.png"))
-            u, v = np.nan_to_num(kma_sample(d["UUU"], wx, wy)), np.nan_to_num(kma_sample(d["VVV"], wx, wy))
-            with open(f"{folder}/{key}_wind.json", "w") as f:
-                json.dump({"lat0": s, "lon0": w, "step": 0.25, "u": np.round(u, 1).tolist(), "v": np.round(v, 1).tolist()},
-                          f, separators=(",", ":"))
-            with open(f"{folder}/{key}_grid.json", "w") as f:   # + 위치와 지역 이름에 쓰는 값
-                json.dump({"t": ints(d["TMP"], 10), "r": ints(d["PCP"], 10), "r3": last3(rains), "s3": last3(snows),
-                           "p": ints(d["PTY"]), "k": ints(d["SKY"]), "h": ints(d["REH"]), "s": ints(d["SNO"], 10),
-                           "u": ints(d["UUU"], 10), "v": ints(d["VVV"], 10)}, f, separators=(",", ":"))
-            for (name, lat, lon), series in zip(CITIES, model["temps"]):
-                x, y = kma_xy(lat, lon)
-                t = float(d["TMP"][int(y + .5), int(x + .5)]) if 0 <= x < NX - 1 and 0 <= y < NY - 1 else math.nan
-                series.append(None if math.isnan(t) else round(t))
-            model["frames"].append({"t": int(when.timestamp() * 1000), "id": key})
-            if len(model["frames"]) % 12 == 0:
-                print(f"KMA {len(model['frames'])}/{len(whens)}")
+    def fetch(item):
+        if time.time() > stop:
+            return
+        try:
+            got[item] = kma_grid(item[1], base, item[0], tries=1)
+        except Exception:
+            pass
+        if len(got) and len(got) % 100 == 0:
+            print(f"KMA 받는 중 {len(got)}/{len(whens) * len(KMA_VARS)}")
+
+    for workers in (6, 4, 3, 2, 2):
+        with ThreadPoolExecutor(workers) as ex:
+            list(ex.map(fetch, todo))
+        todo = [item for item in todo if item not in got]
+        if not todo or time.time() > stop:
+            break
+        print(f"KMA 못 받은 값 {len(todo)}개, 잠시 뒤 다시 받음")
+        time.sleep(PAUSE)
+
+    must = ("TMP", "PCP", "PTY", "SNO")   # 하늘·습도·바람은 빠져도 비·눈은 보여줌
+    blank = np.full((NY, NX), np.nan, dtype="float32")
+    for when in whens:
+        lost = [k for k in must if (when, k) not in got]
+        if lost or np.isnan(got[(when, "TMP")]).all():
+            missed += 1
+            print(f"KMA 빠짐: {when:%d일 %H시}", lost)
+            continue
+        d = {k: got.pop((when, k), blank).copy() for k in KMA_VARS}
+        if flip:
+            d = {k: a[::-1] for k, a in d.items()}
+        land = ~np.isnan(d["TMP"])
+        for k in ("PCP", "SNO"):   # 음수는 비·눈 없음으로 처리
+            d[k] = np.where(land, np.maximum(np.nan_to_num(d[k]), 0), np.nan)
+        rains[when], snows[when] = d["PCP"], d["SNO"]
+        def last3(series):
+            sums = [series.get(when - timedelta(hours=h)) for h in (0, 1, 2)]
+            return None if any(g is None for g in sums) else ints(sum(sums), 10)
+        # 눈은 강수량이 0으로 오므로 신적설로 색을 칠함 (눈 1cm를 물 1mm로 계산)
+        rain, fresh, kind = (np.nan_to_num(d[k]) for k in ("PCP", "SNO", "PTY"))
+        rain = np.where((kind == 2) | (kind == 3), np.maximum(rain, fresh), rain)
+        rain = np.where(kind > 0, np.maximum(rain, 0.1), rain)
+        key = f"{when:%d%H}"
+        JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k.png"))
+        u, v = np.nan_to_num(kma_sample(d["UUU"], wx, wy)), np.nan_to_num(kma_sample(d["VVV"], wx, wy))
+        with open(f"{folder}/{key}_wind.json", "w") as f:
+            json.dump({"lat0": s, "lon0": w, "step": 0.25, "u": np.round(u, 1).tolist(), "v": np.round(v, 1).tolist()},
+                      f, separators=(",", ":"))
+        with open(f"{folder}/{key}_grid.json", "w") as f:   # + 위치와 지역 이름에 쓰는 값
+            json.dump({"t": ints(d["TMP"], 10), "r": ints(d["PCP"], 10), "r3": last3(rains), "s3": last3(snows),
+                       "p": ints(d["PTY"]), "k": ints(d["SKY"]), "h": ints(d["REH"]), "s": ints(d["SNO"], 10),
+                       "u": ints(d["UUU"], 10), "v": ints(d["VVV"], 10)}, f, separators=(",", ":"))
+        for (name, lat, lon), series in zip(CITIES, model["temps"]):
+            x, y = kma_xy(lat, lon)
+            t = float(d["TMP"][int(y + .5), int(x + .5)]) if 0 <= x < NX - 1 and 0 <= y < NY - 1 else math.nan
+            series.append(None if math.isnan(t) else round(t))
+        model["frames"].append({"t": int(when.timestamp() * 1000), "id": key})
+        if len(model["frames"]) % 12 == 0:
+            print(f"KMA {len(model['frames'])}/{len(whens)}")
     if len(model["frames"]) < 12:
         raise RuntimeError(f"받은 시간이 너무 적음: {len(model['frames'])}/{len(whens)}")
     print("KMA 받은 시간", len(model["frames"]), "빠진 시간", missed)
