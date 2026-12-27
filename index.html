@@ -890,12 +890,29 @@ async function loadLive(p){
   if(livePending === job) livePending = null;
   return ok() ? liveMem[k].j : null;
 }
+// 기상청 눈·비: 지금 실황(매시), 6시간 초단기예보(매시), 동네예보(3시간마다)
+async function loadWx(p){
+  const c = cGet("wx", p);
+  if(c && Date.now() - c.t < 5*60000) return c.j;
+  try{
+    const j = await fetchJson(WORKER+"?wx=1&lat="+p.lat.toFixed(4)+"&lon="+p.lon.toFixed(4), 20000);
+    if(!j || !j.wx) return c ? c.j : null;
+    if(c) for(const k of ["us","vf"]) if(!j[k]) j[k] = c.j[k];
+    cSet("wx", p, j);
+    return j;
+  }catch(e){ return c ? c.j : null; }
+}
+// "강수없음", "1mm 미만", "1.0mm", "30.0~50.0mm" -> 숫자. 단위가 없는 코드값은 null
+const wxAmt = v => v == null ? null : /없음/.test(v) ? 0 : !/mm|cm/.test(v) ? (+v === 0 ? 0 : null) : parseFloat(v.replace(/[^0-9.~]/g,""))*(/미만/.test(v) ? 0.5 : 1);
+const PTY = {1:"비",2:"비/눈",3:"눈",4:"소나기",5:"빗방울",6:"빗방울/눈날림",7:"눈날림"};
+const isSnow = p => p === 2 || p === 3 || p === 6 || p === 7;
+const ptyIcon = p => p === 3 || p === 7 ? "❄️" : isSnow(p) ? "🌨️" : p === 4 ? "🌦️" : "🌧️";
 async function loadWeather(){
   const id = ++wxRequest, p = wxPlace;
   $("wxName").textContent = p.name;
   $("wxBody").innerHTML = '<div class="wxMsg">불러오는 중...</div>';
   const at = `latitude=${p.lat.toFixed(3)}&longitude=${p.lon.toFixed(3)}&timezone=Asia%2FSeoul`;
-  const S = {kma:null, ec:cGet("ec",p)?.j ?? null, off:offCached(p), live:null, air:cGet("air",p)?.j ?? null, offDone:false, done:false};
+  const S = {kma:null, ec:cGet("ec",p)?.j ?? null, off:offCached(p), live:null, wx:cGet("wx",p)?.j ?? null, air:cGet("air",p)?.j ?? null, offDone:false, done:false};
   const show = () => { if(id === wxRequest) renderWeather(S); };
   const put = (k, v) => { if(v != null) S[k] = v; show(); };
   const cached = async (kind, url) => {
@@ -923,6 +940,7 @@ async function loadWeather(){
       else put("ec", j);
     }),
     loadLive(p).then(j => put("live", j)),
+    loadWx(p).then(j => put("wx", j)),
     cached("air", "https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").then(j => put("air", j))
   ]);
   S.done = true; show();
@@ -933,7 +951,7 @@ async function loadWeather(){
     await loadOfficial(f);
   }
 }
-function renderWeather({kma, ec, off, live, air, offDone, done}){
+function renderWeather({kma, ec, off, live, wx, air, offDone, done}){
   try{
     const base = kma || ec;
     // 실황(지금 기온)이 2시간 넘게 오래됐으면 쓰지 않고, 같은 시각의 동네예보 기온을 씀
@@ -969,29 +987,66 @@ function renderWeather({kma, ec, off, live, air, offDone, done}){
     };
     const T0 = oNow != null ? oNow : first(oH(nowH), hv(kma,"temperature_2m",nowH), hv(ec,"temperature_2m",nowH));
     const fl = feelsLike(T0, wind, humi);
-    const rainH = base.hourly.time.filter(t => t >= nowH).slice(0,12).filter(t => first(hv(kma,"precipitation",t), hv(ec,"precipitation",t)) >= 0.1);
-    const snowy = rainH.some(t => [71,73,75,77,85,86].includes(code(t)));
-    const tip = fl == null ? "" : `${outfit(fl)}.<br>${rainH.length ? (snowy ? "눈이" : "비가")+" 올 수 있어요 ("+(+rainH[0].slice(11,13))+"시쯤부터): "+(snowy ? "미끄럼 주의" : "우산 챙기세요") : "12시간 안에 비·눈 예보 없음: 우산 필요 없어요"}`;
+    // ---- 기상청 눈·비 ----
+    const kw = t => {   // 한 시간의 하늘·눈비. 가까운 6시간은 매시 새로 나오는 초단기예보를 씀
+      const u = wx?.us?.[t], v = wx?.vf?.[t];
+      if(!u && !v) return null;
+      const p = +(u?.PTY ?? v?.PTY ?? 0);
+      return {p, k:+(u?.SKY ?? v?.SKY ?? 0), r:first(wxAmt(u?.RN1), wxAmt(v?.PCP)) ?? 0, s:isSnow(p) ? wxAmt(v?.SNO) ?? 0 : 0};
+    };
+    const plus = (t,h) => new Date(Date.parse(t+":00Z")+h*HOUR).toISOString().slice(0,13)+":00";
+    const span = (t,n) => Array.from({length:n}, (_,h) => [plus(t,h), kw(plus(t,h))]).filter(x => x[1]);
+    const wet = list => {   // 여러 시간을 묶어 눈비 종류와 양
+      const w = list.filter(x => x[1].p > 0);
+      if(!w.length) return null;
+      const snow = w.find(x => isSnow(x[1].p));
+      return {p:snow ? snow[1].p : w[0][1].p, at:w[0][0], s:w.reduce((a,x) => a+x[1].s, 0), r:w.reduce((a,x) => a+(x[1].p === 3 || x[1].p === 7 ? 0 : x[1].r), 0)};
+    };
+    const wetAmt = w => !w ? "" : w.s > 0 ? "눈 "+w.s.toFixed(1)+"cm" : w.r > 0 ? w.r.toFixed(1)+"mm" : "";
+    const skyIcon = (k,d) => k === 1 ? (d ? "☀️" : "🌙") : k === 3 ? (d ? "⛅" : "☁️") : "☁️";
+    const nb = wx?.now?.base, nAt = nb ? Date.UTC(+nb.slice(0,4), +nb.slice(4,6)-1, +nb.slice(6,8), +nb.slice(8,10)) - 9*HOUR : 0;
+    const nowP = Date.now() - nAt < 2.5*HOUR ? +wx.now.PTY : null;   // 지금 눈비 실황
+    const nowK = kw(nowH), nowWet = nowP > 0 ? nowP : 0;
+    const bigIcon = nowWet ? ptyIcon(nowWet) : nowP == null && nowK?.p > 0 ? ptyIcon(nowK.p) : nowK?.k ? skyIcon(nowK.k, day(nowH)) : wxIcon(code(nowH), day(nowH));
+    const kNext = span(nowH,12), kWet = wet(kNext);
+    const ecH = ec ? ec.hourly.time.filter(t => t >= nowH).slice(0,12).filter(t => hv(ec,"precipitation",t) >= 0.1) : [];
+    const ecSnow = ecH.some(t => [71,73,75,77,85,86].includes(hv(ec,"weather_code",t)));
+    const hh = t => (+t.slice(11,13))+"시";
+    const lines = [];
+    if(nowWet) lines.push(`<b>${ptyIcon(nowWet)} 지금 ${PTY[nowWet] || "비·눈"}</b> (기상청 ${+nb.slice(8,10)}시 실황)`);
+    if(kWet){
+      const amt = wetAmt(kWet);
+      lines.push(`기상청: ${kWet.at === nowH ? "지금" : hh(kWet.at)+"쯤"}부터 ${PTY[kWet.p]} 예보${amt ? " · 12시간 합계 "+amt : ""}: ${isSnow(kWet.p) ? "미끄럼 주의" : "우산 챙기세요"}`);
+    }else if(kNext.length >= 6){
+      lines.push(ecH.length ? `기상청은 12시간 안에 비·눈 없음, ECMWF는 ${hh(ecH[0])}쯤 ${ecSnow ? "눈" : "비"} 예보: 우산을 챙기면 안전해요` : nowWet ? "12시간 안에 그칠 것으로 보여요" : "12시간 안에 비·눈 예보 없음 (기상청·ECMWF 모두)");
+    }else if(done){
+      lines.push("기상청 눈·비 예보를 못 받았어요. " + (ecH.length ? `ECMWF는 ${hh(ecH[0])}쯤 ${ecSnow ? "눈" : "비"} 예보` : "ECMWF에는 비·눈 없음"));
+    }
+    const tip = fl == null ? "" : [outfit(fl)+".", ...lines].join("<br>");
     const kName = off ? "기상청 동네예보" : "기상청";
-    $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${wxIcon(code(nowH), day(nowH))}</span><div>
+    $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${bigIcon}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kT(nowH)}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
         ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${tip ? `<div class="wxTip">${tip}</div>` : ""}
       ${off ? "" : `<div class="wxWait">${offDone ? "기상청 서버가 응답하지 않아 예보를 못 받았어요. 잠시 뒤 다시 열어주세요." : "기상청 예보를 받는 중..."}</div>`}
-      <div class="wxLegend">흰색 ${kName} · <span class="wxE">주황색 ECMWF</span></div>
+      <div class="wxLegend">${wx?.vf ? "그림·눈비: 기상청 (3시간씩) · " : ""}흰색 ${kName} · <span class="wxE">주황색 ECMWF</span></div>
       <div class="wxRow">${hours.map((t,n) => {
         const hr = +t.slice(11,13), label = t.slice(0,10) !== today && (n === 0 || hr === 0) ? "내일 "+hr+"시" : n === 0 ? "오늘 "+hr+"시" : hr+"시";
-        const mm = first(hv(kma,"precipitation",t), hv(ec,"precipitation",t));
-        return `<div><span>${label}</span><span class="wxIc">${wxIcon(code(t), day(t))}</span><span>${kT(t)}</span><span class="wxE">${eT(t)}</span><em>${mm >= 0.1 ? mm.toFixed(1)+"mm" : ""}</em></div>`;
+        const three = span(t,3), w = wet(three), k0 = kw(t), mm = first(hv(kma,"precipitation",t), hv(ec,"precipitation",t));
+        const icon = w ? ptyIcon(w.p) : k0 ? skyIcon(k0.k, day(t)) : wxIcon(code(t), day(t));   // 기상청 우선
+        return `<div><span>${label}</span><span class="wxIc">${icon}</span><span>${kT(t)}</span><span class="wxE">${eT(t)}</span><em>${three.length ? wetAmt(w) : mm >= 0.1 ? mm.toFixed(1)+"mm" : ""}</em></div>`;
       }).join("")}</div>
       <div class="wxRow">${next.map(t => {
         const d0 = new Date(t+"T00:00:00Z"), mm = first(dv(kma,"precipitation_sum",t), dv(ec,"precipitation_sum",t));
-        return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${wxIcon(first(dv(kma,"weather_code",t), dv(ec,"weather_code",t)), 1)}</span>
-          <span>${range(kma,t).replace(" / "," ")}</span><span class="wxE">${range(ec,t).replace(" / "," ")}</span><em>${mm >= 0.5 ? "💧"+mm.toFixed(0)+"mm" : ""}</em></div>`;
+        const full = span(t+"T00:00",24), kd = full.length >= 20 ? full : null, w = kd && wet(kd);
+        const sky = kd && Math.max(...kd.filter(x => +x[0].slice(11,13) >= 9 && +x[0].slice(11,13) <= 18).map(x => x[1].k));
+        const icon = w ? ptyIcon(w.p) : kd ? skyIcon(sky, 1) : wxIcon(first(dv(kma,"weather_code",t), dv(ec,"weather_code",t)), 1);
+        return `<div><span>${d0.getUTCDate()} ${WEEK[d0.getUTCDay()]}</span><span class="wxIc">${icon}</span>
+          <span>${range(kma,t).replace(" / "," ")}</span><span class="wxE">${range(ec,t).replace(" / "," ")}</span><em>${kd ? wetAmt(w) : mm >= 0.5 ? "💧"+mm.toFixed(0)+"mm" : ""}</em></div>`;
       }).join("")}</div>
-      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근"+(off.fcBase ? ", "+(+off.fcBase.slice(6,8))+"일 "+(+off.fcBase.slice(8,10))+"시 발표" : "")+")와 " : ""}ECMWF 값이에요. 출처: 기상청</div>`;
+      <div class="wxSrc">${off ? "기상청 동네예보("+off.name+" 부근"+(off.fcBase ? ", "+(+off.fcBase.slice(6,8))+"일 "+(+off.fcBase.slice(8,10))+"시 발표" : "")+")와 " : ""}ECMWF 값이에요. 기상청 예보가 없는 날의 그림은 ECMWF예요. 출처: 기상청</div>`;
   }catch(e){
     $("wxBody").innerHTML = '<div class="wxMsg">날씨를 불러오지 못했어요. 잠시 뒤 다시 눌러주세요.</div>';
   }
