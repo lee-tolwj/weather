@@ -857,7 +857,9 @@ const saveFav = () => { try{ localStorage.setItem("wxFav", JSON.stringify(wxFav)
 const shortName = n => n.split(" ").pop();
 const favIdx = p => wxFav.findIndex(f => Math.hypot((f.lat-p.lat)*111, (f.lon-p.lon)*111*Math.cos(p.lat*Math.PI/180)) < 1);
 const favTemp = {};
-const favHtml = f => `${f.name}<b>${favTemp[ptKey(f)] ?? "-"}</b>`;
+// 관측값이 오기 전에는 저장해 둔 기상청 예보의 지금 기온을 먼저 보여줌
+const favGuess = f => { const v = offCached(f)?.hourly[kstStr().slice(0,13)+":00"]?.TMP; return v == null ? null : Math.round(+v)+"°"; };
+const favHtml = f => `${f.name}<b>${favTemp[ptKey(f)] ?? favGuess(f) ?? "-"}</b>`;
 async function renderFav(){
   const box = $("wxFav"); if(!box) return;
   box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${favHtml(f)}</button>`).join("");
@@ -941,7 +943,15 @@ async function loadWeather(){
       if(!j && !S.ec) put("kma", await cached("kma", model("kma_seamless")));  // ECMWF를 못 받을 때만
       else put("ec", j);
     }),
-    loadLive(p).then(j => put("live", j)),
+    loadLive(p).then(j => {
+      put("live", j);
+      // 관측값을 못 받았으면 창이 열려 있는 동안 두 번 더 받아봄
+      if(!j) for(const s of [18,40]) setTimeout(async () => {
+        if(id !== wxRequest || $("wx").hidden || S.live) return;
+        const r = await loadLive(p);
+        if(r){ put("live", r); renderFav(); }
+      }, s*1000);
+    }),
     loadWx(p).then(j => put("wx", j)),
     cached("air", "https://air-quality-api.open-meteo.com/v1/air-quality?"+at+"&current=pm10,pm2_5").then(j => put("air", j))
   ]);
@@ -1016,9 +1026,10 @@ function renderWeather({kma, ec, off, live, wx, air, offDone, done}){
     const hh = t => (+t.slice(11,13))+"시";
     const lines = [];
     if(nowWet) lines.push(`<b>${ptyIcon(nowWet)} 지금 ${PTY[nowWet] || "비·눈"}</b> (기상청 ${+nb.slice(8,10)}시 실황)`);
+    else if(nowP === 0 && kWet && kWet.at === nowH) lines.push(`기상청 ${+nb.slice(8,10)}시 실황은 눈·비 없음 (약한 눈은 놓칠 수 있어요)`);
     if(kWet){
       const amt = wetAmt(kWet);
-      lines.push(`기상청: ${kWet.at === nowH ? "지금" : hh(kWet.at)+"쯤"}부터 ${PTY[kWet.p]} 예보${amt ? " · 12시간 합계 "+amt : ""}: ${isSnow(kWet.p) ? "미끄럼 주의" : "우산 챙기세요"}`);
+      lines.push(`기상청: ${kWet.at === nowH ? hh(nowH)+"대" : hh(kWet.at)+"쯤"}부터 ${PTY[kWet.p]} 예보${amt ? " · 12시간 합계 "+amt : ""}: ${isSnow(kWet.p) ? "미끄럼 주의" : "우산 챙기세요"}`);
     }else if(kNext.length >= 6){
       lines.push(ecH.length ? `기상청은 12시간 안에 비·눈 없음, ECMWF는 ${hh(ecH[0])}쯤 ${ecSnow ? "눈" : "비"} 예보: 우산을 챙기면 안전해요` : nowWet ? "12시간 안에 그칠 것으로 보여요" : "12시간 안에 비·눈 예보 없음 (기상청·ECMWF 모두)");
     }else if(done){
