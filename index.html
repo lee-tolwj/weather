@@ -675,7 +675,7 @@ let netFails = 0, netTimer = null;
 function recover(){
   clearTimeout(netTimer);
   for(const k in liveMem) if(!liveMem[k].j) delete liveMem[k];
-  load(); loadSpot();
+  load(); loadSpot(); warmUp();
   if(!$("wx").hidden){ loadWeather(); renderFav(); }
 }
 function retryLater(){
@@ -683,7 +683,8 @@ function retryLater(){
   if(netFails < 6) netTimer = setTimeout(recover, [3,6,12,30,60,60][netFails++]*1000);
 }
 addEventListener("online", () => { netFails = 0; recover(); });
-document.addEventListener("visibilitychange", () => { if(!document.hidden && netFails){ netFails = 0; recover(); } });
+document.addEventListener("visibilitychange", () => { if(document.hidden) return; if(netFails){ netFails = 0; recover(); } else warmUp(); });
+setTimeout(warmUp, 600);
 async function load(){
   try{
     const next = await fetchJson("data/meta.json?t="+Date.now(), 15000);
@@ -859,12 +860,13 @@ const favIdx = p => wxFav.findIndex(f => Math.hypot((f.lat-p.lat)*111, (f.lon-p.
 const favTemp = {};
 // 관측값이 오기 전에는 저장해 둔 기상청 예보의 지금 기온을 먼저 보여줌
 const favGuess = f => { const v = offCached(f)?.hourly[kstStr().slice(0,13)+":00"]?.TMP; return v == null ? null : Math.round(+v)+"°"; };
-const favHtml = f => `${f.name}<b>${favTemp[ptKey(f)] ?? favGuess(f) ?? "-"}</b>`;
+const favSeen = f => { const v = liveOld(f); return v && v.km <= 6 ? Math.round(v.ta)+"°" : null; };
+const favHtml = f => `${f.name}<b>${favTemp[ptKey(f)] ?? favSeen(f) ?? favGuess(f) ?? "-"}</b>`;
 async function renderFav(){
   const box = $("wxFav"); if(!box) return;
   box.innerHTML = wxFav.map((f,i) => `<button class="fv ${favIdx(wxPlace) === i ? "on" : ""}" data-i="${i}">${favHtml(f)}</button>`).join("");
   $("wxStar").textContent = favIdx(wxPlace) >= 0 ? "★ 즐겨찾기 해제 ("+wxFav.length+"/"+MAX_FAV+")" : "☆ 즐겨찾기 ("+wxFav.length+"/"+MAX_FAV+")";
-  box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:f.code || ""}); if(f.code) fillRegions(); });
+  box.querySelectorAll(".fv").forEach(b => b.onclick = () => { const f = wxFav[+b.dataset.i]; choosePlace({name:f.name, lat:f.lat, lon:f.lon, code:f.code || ""}); fillRegions(); });
   await Promise.all(wxFav.map(async f => {
     let t = null;
     const lv = await loadLive(f);
@@ -879,6 +881,22 @@ async function renderFav(){
 // 실시간 관측(기상청 AWS 매분자료): 지금 지역과 즐겨찾기를 한 번에 요청하고 1분 동안 다시 씀
 const liveMem = {};
 let livePending = null;
+const liveOld = p => { const c = cGet("live", p); return c && Date.now() - c.t < 30*60000 ? c.j : null; };   // 30분 안에 받은 관측값
+const stnOf = p => { const c = cGet("stn", p); return c && Date.now() - c.t < 40*HOUR ? c.j : null; };       // 이 지역의 관측소
+async function fetchLive(list){
+  // 관측소를 이미 알면 번호로 바로 물음. 모르는 곳이 있거나 실패하면 위치로 물음
+  const known = list.map(stnOf);
+  if(known.every(Boolean)){
+    try{
+      const r = await fetchJson(WORKER+"?ids="+known.map(s => s.stn).join(","), 10000);
+      if(Array.isArray(r) && r.every(Boolean)) return r.map((v,i) => ({...v, name:known[i].name, km:known[i].km}));
+    }catch(e){}
+  }
+  const r = await fetchJson(WORKER+"?pts="+list.map(ptKey).join(";"), 12000);
+  if(!Array.isArray(r)) throw new Error("no data");
+  r.forEach((v,i) => { if(v) cSet("stn", list[i], {stn:v.stn, name:v.name, km:v.km}); });
+  return r;
+}
 async function loadLive(p){
   const k = ptKey(p), ok = () => liveMem[k] && Date.now() - liveMem[k].t < 60000;
   if(ok()) return liveMem[k].j;
@@ -886,13 +904,18 @@ async function loadLive(p){
   const list = [...new Map([p, wxPlace, ...wxFav].map(q => [ptKey(q), q])).values()];
   const job = livePending = (async () => {
     try{
-      const r = await fetchJson(WORKER+"?pts="+list.map(ptKey).join(";"), 12000);
-      if(Array.isArray(r)) list.forEach((q,i) => liveMem[ptKey(q)] = {t:Date.now(), j:r[i]});
-    }catch(e){ list.forEach(q => liveMem[ptKey(q)] ||= {t:Date.now()-45000, j:null}); }  // 실패하면 15초 뒤 다시
+      const r = await fetchLive(list);
+      list.forEach((q,i) => { liveMem[ptKey(q)] = {t:Date.now(), j:r[i]}; if(r[i]) cSet("live", q, r[i]); });
+    }catch(e){ list.forEach(q => liveMem[ptKey(q)] = {t:Date.now()-45000, j:null}); }  // 실패하면 15초 뒤 다시
   })();
   await job;
   if(livePending === job) livePending = null;
   return ok() ? liveMem[k].j : null;
+}
+// 날씨 창을 열기 전에 미리 받아둠
+function warmUp(){
+  if(document.hidden) return;
+  loadLive(wxPlace); loadWx(wxPlace); loadOfficial(wxPlace);
 }
 // 기상청 눈·비: 지금 실황(매시), 6시간 초단기예보(매시), 동네예보(3시간마다)
 async function loadWx(p){
@@ -916,7 +939,7 @@ async function loadWeather(){
   $("wxName").textContent = p.name;
   $("wxBody").innerHTML = '<div class="wxMsg">불러오는 중...</div>';
   const at = `latitude=${p.lat.toFixed(3)}&longitude=${p.lon.toFixed(3)}&timezone=Asia%2FSeoul`;
-  const S = {kma:null, ec:cGet("ec",p)?.j ?? null, off:offCached(p), live:null, wx:cGet("wx",p)?.j ?? null, air:cGet("air",p)?.j ?? null, offDone:false, done:false};
+  const S = {kma:null, ec:cGet("ec",p)?.j ?? null, off:offCached(p), live:liveOld(p), liveNew:false, liveDone:false, wx:cGet("wx",p)?.j ?? null, air:cGet("air",p)?.j ?? null, offDone:false, done:false};
   const show = () => { if(id === wxRequest) renderWeather(S); };
   const put = (k, v) => { if(v != null) S[k] = v; show(); };
   const cached = async (kind, url) => {
@@ -944,12 +967,13 @@ async function loadWeather(){
       else put("ec", j);
     }),
     loadLive(p).then(j => {
+      S.liveDone = true; if(j) S.liveNew = true;
       put("live", j);
       // 관측값을 못 받았으면 창이 열려 있는 동안 두 번 더 받아봄
       if(!j) for(const s of [18,40]) setTimeout(async () => {
-        if(id !== wxRequest || $("wx").hidden || S.live) return;
+        if(id !== wxRequest || $("wx").hidden || S.liveNew) return;
         const r = await loadLive(p);
-        if(r){ put("live", r); renderFav(); }
+        if(r){ S.liveNew = true; put("live", r); renderFav(); }
       }, s*1000);
     }),
     loadWx(p).then(j => put("wx", j)),
@@ -963,7 +987,7 @@ async function loadWeather(){
     await loadOfficial(f);
   }
 }
-function renderWeather({kma, ec, off, live, wx, air, offDone, done}){
+function renderWeather({kma, ec, off, live, liveNew, liveDone, wx, air, offDone, done}){
   try{
     const base = kma || ec;
     // 실황(지금 기온)이 2시간 넘게 오래됐으면 쓰지 않고, 같은 시각의 동네예보 기온을 씀
@@ -1040,7 +1064,7 @@ function renderWeather({kma, ec, off, live, wx, air, offDone, done}){
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${bigIcon}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kT(nowH)}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
-        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}</small><br>` : ""}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
+        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}${liveNew || liveDone ? "" : " · 새 값 받는 중"}</small><br>` : liveDone ? "" : "<small>실시간 관측 받는 중...</small><br>"}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${tip ? `<div class="wxTip">${tip}</div>` : ""}
       ${off ? "" : `<div class="wxWait">${offDone ? "기상청 서버가 응답하지 않아 예보를 못 받았어요. 잠시 뒤 다시 열어주세요." : "기상청 예보를 받는 중..."}</div>`}
@@ -1076,7 +1100,16 @@ async function fillRegions(){
   await Promise.all([loadKr("city"), loadKr("town")]);
   if(!KR.city.list || !KR.town.list){ $("wxSido").innerHTML = wxOptions("지역 목록을 못 불러왔어요", []); return; }
   $("wxSido").innerHTML = wxOptions("시·도", Object.entries(SIDO));
-  const code = wxPlace.code || (KR.town.list.find(f => f.name === "병점1동") || {}).code || "";
+  // 지역 코드가 없는 즐겨찾기는 이름과 위치로 찾아 위쪽 선택칸을 맞춤
+  if(!wxPlace.code){
+    const far = f => Math.hypot((f.at[0]-wxPlace.lat)*111, (f.at[1]-wxPlace.lon)*88);
+    const hit = KR.town.list.filter(f => f.name === shortName(wxPlace.name) && far(f) < 8).sort((a,b) => far(a)-far(b))[0];
+    if(hit){
+      wxPlace.code = hit.code;
+      const i = favIdx(wxPlace); if(i >= 0 && !wxFav[i].code){ wxFav[i].code = hit.code; saveFav(); }
+    }
+  }
+  const code = wxPlace.code || "";
   if(code){ $("wxSido").value = code.slice(0,2); fillCities(); $("wxCity").value = code.slice(0,5); fillTowns(); $("wxTown").value = code.length > 5 ? code : ""; }
 }
 function fillCities(){
