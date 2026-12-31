@@ -112,14 +112,46 @@
   #wxFav .fv.on{outline:2px solid #ffb84d}
   .wxTip{margin:6px 0;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,.1);line-height:1.45}
   .wxSrc{font-size:.8em;color:#9aa6c4;text-align:right}
+  /* ---------- 회색 지도 + 위쪽 정보 + 어두운 시간 막대 ---------- */
+  html,body{background:#3f4144}
+  #head{flex:none;background:#4a4c4f;color:#fff;box-shadow:0 1px 5px rgba(0,0,0,.45);z-index:1100;position:relative}
+  #info{position:static;background:none;color:#fff;box-shadow:none;border-radius:0;max-height:none;padding:8px 14px 0;line-height:1.35;
+    height:calc(80px * var(--fs,1.45));font-size:calc(12px * var(--fs,1.45));white-space:nowrap;overflow:hidden}
+  #info b{display:block;font-size:calc(23px * var(--fs,1.45));font-weight:500;overflow:hidden;text-overflow:ellipsis}
+  #info span{display:block;color:#d3d6d9;overflow:hidden;text-overflow:ellipsis}
+  #info span.warn{color:#ffd27a}
+  #top{position:static;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding:6px 10px 9px}
+  #top::-webkit-scrollbar{display:none}
+  #top button{flex:none;background:transparent;color:#fff;border:1px solid #96999d;box-shadow:none;white-space:nowrap}
+  #top button.on{background:#e9ebed;border-color:#e9ebed;color:#24272a;font-weight:bold}
+  #top #wxOpen{background:#e0a11b;border-color:#e0a11b;color:#1d1d1d}
+  #status,body.simple #status,body.dark #status{position:absolute;left:10px;top:6px;width:auto;z-index:900;color:#fff;text-shadow:0 0 4px #000,0 0 3px #000;pointer-events:none}
+  #panel{position:absolute;left:8px;top:8px;z-index:1000}
+  body.simple #map{background:#64676b}
+  body.simple .city,.place{font-weight:600;color:#f1f2f3}
+  #marks{position:absolute;left:0;top:0;pointer-events:none}
+  #target{width:44px;height:44px;margin:-22px 0 0 -22px;
+    background:linear-gradient(#fff6e6,#fff6e6) 50% 0/4px 13px,linear-gradient(#fff6e6,#fff6e6) 50% 100%/4px 13px,linear-gradient(#fff6e6,#fff6e6) 0 50%/13px 4px,linear-gradient(#fff6e6,#fff6e6) 100% 50%/13px 4px;
+    background-repeat:no-repeat;filter:drop-shadow(0 0 2px #000)}
+  #target:before{left:20px;top:20px;width:4px;height:4px;border-radius:50%;background:#fff6e6;box-shadow:none}
+  #target:after{display:none}
+  #now{position:absolute;left:50%;bottom:0;transform:translateX(-50%);z-index:950;background:#e0a11b;color:#1d1d1d;border-radius:10px 10px 0 0;padding:4px 14px;white-space:nowrap;
+    font-size:calc(14px * var(--fs,1.45))}
+  .leaflet-control-attribution{font-size:9px;background:rgba(40,42,45,.55)!important;color:#cfd2d5}
+  .leaflet-control-attribution a{color:#cfd2d5}
+  .leaflet-bottom{bottom:calc(30px * var(--fs,1.45))}
+  #line{background:#4a4c4f;color:#fff}
+  #play{background:transparent;box-shadow:none;color:#fff6e6;font-size:calc(24px * var(--fs,1.45));width:64px}
+  .day{color:#fff}
+  .tick{color:#c3c7cb}
+  #cursor{background:#e0a11b}
+  #legend{color:#fff;text-shadow:0 0 3px rgba(0,0,0,.7);padding:4px 0}
+  #legend span{flex:1;text-align:center}
 </style>
 </head>
 <body>
-<div id="wrap">
-  <div id="map"></div>
-  <canvas id="wind"></canvas>
-  <div id="target"></div>
-  <div id="info">지도를 움직여 + 를 원하는 곳에 맞추세요</div>
+<div id="head">
+  <div id="info">지도를 움직여 가운데 표시를 원하는 곳에 맞추세요</div>
   <div id="top">
     <button id="wxOpen">날씨 확인</button>
     <button data-m="ecmwf" class="on">ECMWF</button>
@@ -127,7 +159,14 @@
     <button id="home">한국</button>
     <button id="reload">새로고침</button>
     <button id="arrowBtn">화면 설정</button>
-    <div id="status">불러오는 중...</div>
+  </div>
+</div>
+<div id="wrap">
+  <div id="map"></div>
+  <canvas id="marks"></canvas>
+  <canvas id="wind"></canvas>
+  <div id="target"></div>
+  <div id="status">불러오는 중...</div>
     <div id="panel" hidden>
       <label>글자 크기 <input type="range" id="font" min="1" max="2" step="0.05"></label>
       <label>비 진하기 <input type="range" id="rainAlpha" min="0.2" max="1" step="0.05"></label>
@@ -144,7 +183,7 @@
       <div id="colors"></div>
       <button id="defaults">처음 값으로</button>
     </div>
-  </div>
+  <div id="now">-</div>
 </div>
 <div id="wx" hidden>
   <div id="wxCard">
@@ -155,7 +194,6 @@
     <div id="wxBody"></div>
   </div>
 </div>
-<div id="now">-</div>
 <div id="line">
   <button id="play">▶</button>
   <div id="scrollbox"><div id="scroll"><div id="strip"></div></div><div id="cursor"></div></div>
@@ -166,8 +204,15 @@
 <script>
 const $ = id => document.getElementById(id);
 const PX = 12, WEEK = "일월화수목금토", HOUR = 3600000;
-$("legend").innerHTML = "<span>mm/h</span>" + [1,3,7,10,20,30].map(v => `<span>${v}</span>`).join("");
-$("legend").style.background = "linear-gradient(90deg,rgb(70,160,235),rgb(20,100,235),rgb(0,190,170),rgb(40,200,40),rgb(235,220,0),rgb(235,40,30),rgb(200,0,170))";
+// 색 눈금 (build.py의 LEVELS·COLORS와 같은 값, 1시간에 오는 양)
+const LV = [0.05,0.6,1.3,2.2,3,4.5,6.7,10,30];
+const RGB = [[66,118,158],[58,124,168],[58,150,164],[56,162,122],[94,170,62],[170,170,60],[178,66,64],[168,58,150],[226,190,236]];
+const rainColor = v => { let i = 0; while(i < LV.length-2 && v > LV[i+1]) i++; const f = Math.max(0, Math.min(1, (v-LV[i])/(LV[i+1]-LV[i]))); return "rgb("+RGB[i].map((c,n) => Math.round(c+(RGB[i+1][n]-c)*f)).join()+")"; };
+{
+  const at = [0.5,1,2,3,5,7,10,30], n = at.length+1;
+  $("legend").innerHTML = "<span>mm/h</span>" + at.map(v => `<span>${v}</span>`).join("");
+  $("legend").style.background = "linear-gradient(90deg,"+rainColor(0.1)+","+at.map((v,i) => `${rainColor(v)} ${(i+1.5)/n*100}%`).join()+")";
+}
 const map = L.map("map",{zoomControl:false,minZoom:2,maxZoom:15}).setView([36,127],4);
 let tiles = null, bigTiles = null;
 function setTiles(big){
@@ -197,14 +242,72 @@ const AREAS = {w:[[-80,-180],[80,180]], a:[[15,100],[55,160]], k:[[31.4,123],[43
 function region(){
   if(model === "kma") return "k";
   const b = map.getBounds();
-  return map.getZoom() >= 4 && b.getSouth() >= 10 && b.getNorth() <= 60 && b.getWest() >= 95 && b.getEast() <= 165 ? "a" : "w";
+  return map.getZoom() >= 4 && b.getSouth() >= 15 && b.getNorth() <= 55 && b.getWest() >= 100 && b.getEast() <= 160 ? "a" : "w";
 }
-const src = (k,r) => `data/${model}/${meta.models[model].frames[k].id}_${r}.png?v=${meta.made}`;
+const src = (k,r) => `data/${model}/${meta.models[model].frames[k].id}_${r}.${meta.look ? "webp" : "png"}?v=${meta.made}`;
+// ---------- 눈송이·번개 무늬: 지도를 확대해도 같은 크기로 그림 ----------
+const marks = $("marks"), mctx = marks.getContext("2d");
+// 지명 글씨를 가리지 않게 비구름과 지명 사이 층에 넣음
+map.createPane("marks").style.zIndex = 430;
+map.getPane("marks").style.pointerEvents = "none";
+map.getPane("marks").appendChild(marks);
+const maskCache = {};
+let markKey = "";
+function loadMask(url){
+  return maskCache[url] ||= new Promise((ok, no) => {
+    const old = Object.keys(maskCache); if(old.length > 14) delete maskCache[old[0]];
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement("canvas"); c.width = img.width; c.height = img.height;
+      const x = c.getContext("2d", {willReadFrequently:true}); x.drawImage(img,0,0);
+      const d = x.getImageData(0,0,c.width,c.height).data, a = new Uint8Array(c.width*c.height);
+      for(let i = 0; i < a.length; i++) a[i] = d[i*4];
+      ok({w:c.width, h:c.height, a});
+    };
+    img.onerror = () => { delete maskCache[url]; no(new Error("무늬 없음")); };
+    img.src = url;
+  });
+}
+const mercY = lat => Math.log(Math.tan(Math.PI/4 + Math.max(-85,Math.min(85,lat))*Math.PI/360));
+function flake(x, y, r){
+  for(let k = 0; k < 3; k++){
+    const a = k*Math.PI/3 + Math.PI/6, dx = Math.cos(a)*r, dy = Math.sin(a)*r;
+    mctx.moveTo(x-dx,y-dy); mctx.lineTo(x+dx,y+dy);
+  }
+}
+async function drawMarks(){
+  if(!meta || !meta.look){ mctx.clearRect(0,0,marks.width,marks.height); return; }
+  const {i,j,mix} = around(), r = region(), f = meta.models[model].frames[mix < .5 ? i : j];
+  const url = `data/${model}/${f.id}_${r}_s.png?v=${meta.made}`;
+  markKey = url;
+  let m; try{ m = await loadMask(url); }catch(e){ mctx.clearRect(0,0,marks.width,marks.height); return; }
+  if(markKey !== url) return;
+  L.DomUtil.setPosition(marks, map.containerPointToLayerPoint([0,0]));
+  mctx.clearRect(0,0,marks.width,marks.height);
+  const [[s,w],[n,e]] = AREAS[r], top = mercY(n), bottom = mercY(s), step = 20;
+  // 지도와 함께 움직이도록 지도 좌표에 맞춘 간격으로 놓음
+  const o = map.getPixelBounds().min, x0 = Math.floor(o.x/step), y0 = Math.floor(o.y/step);
+  const snow = new Path2D(), W = marks.width, H = marks.height, storms = [];
+  mctx.beginPath();
+  for(let gy = y0; (gy*step-o.y) < H+step; gy++) for(let gx = x0; (gx*step-o.x) < W+step; gx++){
+    const x = gx*step-o.x, y = gy*step-o.y, p = map.containerPointToLatLng([x,y]);
+    const lon = r === "w" ? wrapLon(p.lng) : p.lng;
+    const mx = Math.floor((lon-w)/(e-w)*m.w), my = Math.floor((top-mercY(p.lat))/(top-bottom)*m.h);
+    if(mx < 0 || my < 0 || mx >= m.w || my >= m.h) continue;
+    const v = m.a[my*m.w+mx];
+    if(v === 100){ if((gx+gy)%2 === 0) flake(x,y,5); else { mctx.moveTo(x-1.6,y); mctx.lineTo(x+1.6,y); mctx.moveTo(x,y-1.6); mctx.lineTo(x,y+1.6); } }
+    else if(v === 200 && (gx+gy)%2 === 0) storms.push([x,y]);
+  }
+  mctx.lineCap = "round"; mctx.lineWidth = 1.5; mctx.strokeStyle = "rgba(236,238,252,.88)"; mctx.stroke();
+  mctx.beginPath();
+  for(const [x,y] of storms) [[2,-9],[-5,1],[-1,1],[-3,9],[5,-2],[1,-2]].forEach(([a,b],k) => k ? mctx.lineTo(x+a,y+b) : mctx.moveTo(x+a,y+b));
+  mctx.fillStyle = "#ffe84a"; mctx.fill(); mctx.lineWidth = .8; mctx.strokeStyle = "rgba(50,40,0,.8)"; mctx.stroke();
+}
 function paint(){
   if(!meta) return;
   const {i,j,mix} = around(), r = region(), shifts = r === "w" ? [0,360] : [0];
   const wanted = [];
-  for(const d of shifts) wanted.push([src(i,r),d,.9*(1-mix*.5)], [src(j,r),d,.9*mix]);
+  for(const d of shifts) wanted.push([src(i,r),d,1-mix*.5], [src(j,r),d,mix]);
   while(layers.length < wanted.length) layers.push(null);
   layers.forEach((layer,n) => {
     if(n >= wanted.length){ if(layer){ layer.remove(); layers[n] = null; } return; }
@@ -218,7 +321,7 @@ function paint(){
   });
   // 다음 장면 미리 받기
   if(j+1 < meta.models[model].frames.length) new Image().src = src(j+1,r);
-  loadWind(i);
+  loadWind(i); drawMarks();
 }
 async function loadWind(i){
   const key = model + meta.models[model].frames[i].id;
@@ -264,7 +367,7 @@ function showKmaSpot(){
   const g = kmaGrid(), c = map.getCenter(), n = kmaCell(c.lat, c.lng);
   if(!g){ $("info").textContent = kmaError ? "지점 정보 실패: "+kmaError : "지점 정보 불러오는 중..."; return; }
   const val = (k, s=10) => n < 0 || !g[k] || g[k][n] === -999 ? null : g[k][n]/s;
-  if(val("t") == null){ $("info").innerHTML = "기상청 단기예보가 없는 곳이에요.<br>한국 주변으로 옮기거나 ECMWF를 눌러주세요."; return; }
+  if(val("t") == null){ $("info").innerHTML = "<b>기상청 예보가 없는 곳</b><span>한국 주변으로 옮기거나 ECMWF를 눌러주세요</span>"; return; }
   const p = val("p",1), k = val("k",1), u = val("u") ?? 0, v = val("v") ?? 0;
   const sky = p === 3 ? "❄️ 눈" : p === 2 ? "🌨️ 비/눈" : p === 4 ? "🌦️ 소나기" : p > 0 ? "🌧️ 비" : k === 4 ? "☁️ 흐림" : k === 3 ? "⛅ 구름 많음" : k === 1 ? "☀️ 맑음" : "🌂 비 없음";
   const deg = (Math.atan2(-u,-v)*180/Math.PI+360)%360;
@@ -273,11 +376,10 @@ function showKmaSpot(){
   const amount = weak ? "아주 약함" : p === 3 ? (s > 0 ? num(s,1," cm/h") : "아주 약함") : num(val("r"),1," mm/h") + (p === 2 ? ` · 눈 ${num(s,1," cm/h")}` : "");
   // 이 시간의 자료가 빠져 앞 시간 값을 보여줄 때는 알려줌
   const gap = Math.round((shownTime() - kmaFrame().t)/HOUR);
-  const note = gap > 0 ? `<small>이 시간 자료가 없어 ${gap}시간 전 값이에요</small><br>` : "";
-  $("info").innerHTML = `<b>${sky} · ${amount}</b><br>${note}`
-    + (weak && val("r3") === 0 && val("s3") === 0 ? "양이 거의 없는 약한 눈비예요<br>" : `지난 3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}<br>`)
-    + `기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")}<br>`
-    + `바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")} · 위도 ${c.lat.toFixed(2)}, 경도 ${wrapLon(c.lng).toFixed(2)}`;
+  const note = gap > 0 ? `<span class="warn">이 시간 자료가 없어 ${gap}시간 전 값이에요</span>` : "";
+  $("info").innerHTML = `<b>${sky} · ${amount}</b>`
+    + `<span>기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")} · 바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")}</span>`
+    + (note || "<span>" + (weak && val("r3") === 0 && val("s3") === 0 ? "양이 거의 없는 약한 눈비" : `3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}`) + ` · ${c.lat.toFixed(2)}, ${wrapLon(c.lng).toFixed(2)}</span>`);
 }
 // 2.5도 격자(북위 90도, 서경 180도부터)에서 바람 값 읽기
 function windAt(grid,lat,lng){
@@ -318,10 +420,10 @@ function showSpot(){
   if(i < 0){ $("info").textContent = "이 시간의 자료가 없어요"; return; }
   const c = h.weather_code[i], deg = h.wind_direction_10m[i];
   const sky = c >= 95 ? "⛈️ 뇌우" : h.snowfall[i] > 0 ? "❄️ 눈" : h.precipitation[i] >= 0.1 ? "🌧️ 비" : c >= 45 && c <= 48 ? "🌫️ 안개" : c === 3 ? "☁️ 흐림" : c >= 1 ? "🌤️ 구름 조금" : c === 0 ? "☀️ 맑음" : "🌂 비 없음";
-  $("info").innerHTML = `<b>${sky} · ${num(h.precipitation[i],1," mm/h")}</b><br>`
-    + `지난 3시간 합계 ${i >= 2 ? num(h.precipitation[i]+h.precipitation[i-1]+h.precipitation[i-2],1," mm") : "-"}<br>`
-    + `기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")} · 눈 ${num(h.snowfall[i],1," cm")}<br>`
-    + `바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")} · 위도 ${s.lat}, 경도 ${s.lon}`;
+  const snowing = h.snowfall[i] > 0;
+  $("info").innerHTML = `<b>${sky} · ${snowing ? num(h.snowfall[i],1," cm/h") : num(h.precipitation[i],1," mm/h")}</b>`
+    + `<span>기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")} · 바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")}</span>`
+    + `<span>3시간 합계 ${i >= 2 ? num(h.precipitation[i]+h.precipitation[i-1]+h.precipitation[i-2],1," mm") : "-"} · ${s.lat}, ${s.lon}</span>`;
 }
 async function loadSpot(){
   if(model === "kma"){ showSpot(); wantKmaGrid(); return; }
@@ -366,12 +468,13 @@ const HOURS = () => { const f = meta.models[model].frames; return Math.max(0, Ma
 let dots = [];
 function resetWind(){ wctx.clearRect(0,0,wind.width,wind.height); dots = []; }
 // 화살표 설정 (폰에 저장)
-const DEFAULTS = {v:2, simple:true, font:1.45, rain:0.8, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
+const DEFAULTS = {v:2, simple:true, font:1.45, rain:1, look:2, big:false, bright:0.78, dark:false, flow:false, on:true, count:160, size:1, width:2.2, speed:1, color:"#111111"};
 const COLORS = ["#111111","#ffffff","#d50000","#0d47a1","#7b1fa2","#ff6f00"];
 let opt = {...DEFAULTS};
 try{
   const saved = JSON.parse(localStorage.getItem("arrows"));
   Object.assign(opt, saved);
+  if(saved && saved.look !== 2){ opt.look = 2; opt.rain = 1; }   // 새 색감에 맞춰 한 번만 진하게
   if(saved && saved.v !== 2){ opt.v = 2; opt.font = Math.max(opt.font || 0, 1.45); }
   // 처음 간결한 지도로 바뀔 때는 어두운 바탕에 잘 보이는 흰 바람선 사용
   if(!saved || saved.simple === undefined){ opt.color = "#ffffff"; opt.flow = true; }
@@ -419,8 +522,8 @@ async function loadLand(){
     const world = await fetchJson("https://unpkg.com/world-atlas@2.0.2/countries-50m.json");
     const shapes = topojson.feature(world, world.objects.countries);
     // 바탕색은 비구름 아래, 선은 비구름 위에 그려 해안선이 가려지지 않게 함
-    land = L.geoJSON(shapes,{pane:"land", interactive:false, style:{stroke:false, fillColor:"#66717d", fillOpacity:1}});
-    lines = L.geoJSON(shapes,{pane:"lines", interactive:false, style:{fill:false, color:"#1d252e", weight:1.2, opacity:.85}});
+    land = L.geoJSON(shapes,{pane:"land", interactive:false, style:{stroke:false, fillColor:"#72757a", fillOpacity:1}});
+    lines = L.geoJSON(shapes,{pane:"lines", interactive:false, style:{fill:false, color:"#17191c", weight:1.4, opacity:.9}});
     setBase();
   }catch(e){
     $("status").textContent = "간결한 지도를 불러오지 못해 일반 지도를 보여줘요";
@@ -510,7 +613,7 @@ function drawKorea(){
     krShapes.push(L.geoJSON({type:"FeatureCollection", features:list.map(f => f.feature)},
       {pane, renderer, interactive:false, style}).addTo(map));
   };
-  add(cities,"land",landCanvas,{stroke:false, fillColor:"#66717d", fillOpacity:1});
+  add(cities,"land",landCanvas,{stroke:false, fillColor:"#72757a", fillOpacity:1});
   add(towns,"lines",linesCanvas,{fill:false, color:"#222b35", weight:z < 11 ? 0.6 : 0.8, opacity:z < 11 ? .45 : .6});
   add(cities,"lines",linesCanvas,{fill:false, color:"#141b23", weight:z < 8 ? 0.8 : z < 9 ? 1.2 : 1.8, opacity:z < 9 ? .65 : .9});
   pickLabels(cities,towns);
@@ -645,7 +748,7 @@ function animate(){
   }
   wctx.lineCap = wctx.lineJoin = "round";
   // 흰 테두리를 먼저 그려 어떤 바탕에서도 보이게 함
-  if(opt.flow){ wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width*0.7; wctx.stroke(path); return; }
+  if(opt.flow){ wctx.globalAlpha = .75; wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width*0.6; wctx.stroke(path); wctx.globalAlpha = 1; return; }
   // 흰 화살표는 테두리를 검게
   wctx.strokeStyle = opt.color === "#ffffff" ? "#222" : "rgba(255,255,255,.95)"; wctx.lineWidth = opt.width+2.3; wctx.stroke(path);
   wctx.strokeStyle = opt.color; wctx.lineWidth = opt.width; wctx.stroke(path);
@@ -658,7 +761,7 @@ function buildStrip(){
   for(let i=1;i<=n;i++){
     if(i === n || kst(i).getUTCDate() !== kst(first).getUTCDate()){
       const d = kst(first);
-      html += `<div class="day" style="left:${half+first*PX}px;width:${(i-first)*PX}px;background:${d.getUTCDate()%2 ? "#dde6f0" : "#eef2f7"}">${weekday(d)}요일 ${d.getUTCDate()}</div>`;
+      html += `<div class="day" style="left:${half+first*PX}px;width:${(i-first)*PX}px;background:${d.getUTCDate()%2 ? "#4a4c4f" : "#3a3c3f"}">${weekday(d)}요일 ${d.getUTCDate()}</div>`;
       first = i;
     }
   }
@@ -711,7 +814,9 @@ function status(){
 function resize(){
   wind.width = $("wrap").clientWidth;
   wind.height = $("wrap").clientHeight;
-  map.invalidateSize(); resetWind();
+  marks.width = wind.width; marks.height = wind.height;
+  marks.style.width = wind.width+"px"; marks.style.height = wind.height+"px";
+  map.invalidateSize(); resetWind(); drawMarks();
   if(meta){ buildStrip(); paint(); }
 }
 function stop(){ clearInterval(playing); playing = null; $("play").textContent = "▶"; }
@@ -743,8 +848,11 @@ document.querySelectorAll("[data-m]").forEach(b => b.onclick = () => {
 $("home").onclick = () => map.setView([36,127],5);
 $("reload").onclick = () => { load(); moveSpot(); };
 map.on("move", resetWind);
+map.on("move", drawMarks);
+map.on("zoomstart", () => { markKey = ""; mctx.clearRect(0,0,marks.width,marks.height); });
+new ResizeObserver(() => { if(wind.width !== $("wrap").clientWidth || wind.height !== $("wrap").clientHeight) resize(); }).observe($("wrap"));
 map.on("moveend", paint);
-map.on("movestart", () => { spot = null; spotError = ""; spotRequest++; $("info").textContent = "손을 떼면 + 위치의 정보를 보여줘요"; });
+map.on("movestart", () => { spot = null; spotError = ""; spotRequest++; $("info").textContent = "손을 떼면 가운데 위치의 정보를 보여줘요"; });
 map.on("moveend", moveSpot);
 addEventListener("resize", resize);
 setInterval(() => { if(!document.hidden){ load(); loadSpot(); } }, 30*60*1000);

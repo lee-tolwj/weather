@@ -3,7 +3,7 @@ import functools, json, math, os, re, signal, tempfile, time, urllib.parse, urll
 from datetime import datetime, timedelta, timezone
 import numpy as np
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from PIL import Image, ImageDraw
+from PIL import Image
 
 # 진행 상황이 로그에 바로 보이게 함
 print = functools.partial(print, flush=True)
@@ -17,9 +17,10 @@ CITIES = [("서울",37.57,126.98),("부산",35.18,129.08),("제주",33.5,126.53)
           ("베이징",39.9,116.4),("상하이",31.23,121.47),("타이베이",25.03,121.56),("도쿄",35.68,139.69),
           ("오사카",34.69,135.5),("삿포로",43.06,141.35),("블라디보스토크",43.12,131.89),("방콕",13.75,100.5),
           ("런던",51.51,-0.13),("뉴욕",40.71,-74.01),("시드니",-33.87,151.21)]
-LEVELS = [0.1, 1, 3, 7, 10, 20, 30, 50]
-RAIN = [(70,160,235),(20,100,235),(0,190,170),(40,200,40),(235,220,0),(235,40,30),(200,0,170),(255,230,255)]
-SNOW = [(215,215,250),(180,175,245),(150,135,235),(125,100,225),(105,70,205),(90,50,180),(70,30,150),(50,20,120)]
+# 비와 눈은 같은 색으로 칠하고, 눈과 번개는 앱에서 무늬로 표시
+LEVELS = [0.05, 0.6, 1.3, 2.2, 3, 4.5, 6.7, 10, 30]
+COLORS = [(66,118,158),(58,124,168),(58,150,164),(56,162,122),(94,170,62),(170,170,60),(178,66,64),(168,58,150),(226,190,236)]
+ALPHA = ([0.04, 0.1, 0.4, 1.0], [0, 105, 200, 232])   # 가장자리는 옅게 번지듯이
 
 
 def read_grib(path):
@@ -72,29 +73,26 @@ def render(rain, snow, cape, region, path):
     lons = w + (e - w) * (np.arange(width) + 0.5) / width
     v = sample(rain, lats, lons)
     is_snow = sample(snow, lats, lons) > 0.5
-    img = np.zeros((height, width, 4), dtype=np.uint8)
+    storm = np.zeros_like(is_snow) if cape is None else (sample(cape, lats, lons) >= 800) & (v >= 1)
+    save_picture(v, is_snow, storm, path)
+
+
+def save_picture(v, is_snow, storm, path):
+    """색 그림(.webp)과 무늬 지도(_s.png: 눈 100, 번개 200)를 저장"""
+    img = np.zeros(v.shape + (4,), dtype=np.uint8)
     for c in range(3):
-        img[..., c] = np.where(is_snow, np.interp(v, LEVELS, [p[c] for p in SNOW]),
-                               np.interp(v, LEVELS, [p[c] for p in RAIN]))
-    img[..., 3] = np.where(v >= 0.1, np.clip(150 + v * 50, 0, 225), 0)
-    pic = Image.fromarray(img, "RGBA")
-    if cape is not None:   # 번개 표시: 불안정도가 크고 비가 오는 곳
-        storm = (sample(cape, lats, lons) >= 800) & (v >= 1)
-        draw = ImageDraw.Draw(pic)
-        step = 28
-        for row, y in enumerate(range(step // 2, height, step)):
-            for x in range(step // 2 + (row % 2) * step // 2, width, step):
-                if storm[y, x]:
-                    bolt = [(x+2,y-9),(x-5,y+1),(x-1,y+1),(x-3,y+9),(x+5,y-2),(x+1,y-2)]
-                    draw.polygon(bolt, fill=(255,235,40,255), outline=(60,50,0,255))
-    pic.quantize(255, method=Image.Quantize.FASTOCTREE).save(path, compress_level=6)
+        img[..., c] = np.interp(v, LEVELS, [p[c] for p in COLORS])
+    img[..., 3] = np.interp(v, *ALPHA)
+    Image.fromarray(img, "RGBA").save(path + ".webp", quality=84, alpha_quality=88, method=3)
+    marks = np.where(storm, 200, np.where(is_snow & (v >= 0.08), 100, 0)).astype(np.uint8)
+    Image.fromarray(marks[::4, ::4], "L").save(path + "_s.png", compress_level=9)
 
 
 def save_frame(model, key, when, rain, snow, cape, u, v, t2):
     folder = f"{OUT}/data/{model['name']}"
     os.makedirs(folder, exist_ok=True)
     for region in REGIONS:   # 여러 장을 동시에 그림
-        job = POOL.submit(render, rain, snow, cape, region, f"{folder}/{key}_{region}.png")
+        job = POOL.submit(render, rain, snow, cape, region, f"{folder}/{key}_{region}")
         JOBS.append(job)
     while len(JOBS) > 8:   # 메모리가 넘치지 않게 기다림
         JOBS.pop(0).result()
@@ -182,15 +180,19 @@ def kma_render(rain, snow, path):
     lats = np.degrees(2 * np.arctan(np.exp(ys)) - math.pi / 2)
     lons = w + (e - w) * (np.arange(width) + 0.5) / width
     x, y = kma_xy(lats[:, None], lons[None, :])
-    v = np.nan_to_num(kma_sample(rain, x, y))
-    wet = kma_sample((rain > 0).astype("float32"), x, y)   # 눈구름 가장자리가 비 색으로 칠해지지 않게 비율로 판단
-    is_snow = np.nan_to_num(kma_sample(snow, x, y)) > 0.5 * np.nan_to_num(wet)
-    img = np.zeros((height, width, 4), dtype=np.uint8)
-    for c in range(3):
-        img[..., c] = np.where(is_snow, np.interp(v, LEVELS, [p[c] for p in SNOW]),
-                               np.interp(v, LEVELS, [p[c] for p in RAIN]))
-    img[..., 3] = np.where(v >= 0.1, np.clip(150 + v * 50, 0, 225), 0)
-    Image.fromarray(img, "RGBA").quantize(255, method=Image.Quantize.FASTOCTREE).save(path, compress_level=6)
+    v = np.nan_to_num(kma_sample(soften(rain), x, y))
+    wet = np.nan_to_num(kma_sample(soften((rain > 0).astype("float32")), x, y))
+    is_snow = np.nan_to_num(kma_sample(soften(snow * (rain > 0)), x, y)) > 0.5 * wet
+    save_picture(v, is_snow, np.zeros_like(is_snow), path)
+
+
+def soften(a):
+    """5km 칸의 계단 모양을 부드럽게 (양의 합은 그대로)"""
+    for _ in range(2):
+        p = np.pad(a, 1, mode="edge")
+        p = (p[:-2] + 2 * p[1:-1] + p[2:]) / 4
+        a = (p[:, :-2] + 2 * p[:, 1:-1] + p[:, 2:]) / 4
+    return a
 
 
 def ints(a, scale=1):
@@ -291,7 +293,7 @@ def build_kma(tmp):
         rain = np.where((kind == 2) | (kind == 3), np.maximum(rain, fresh), rain)
         rain = np.where(kind > 0, np.maximum(rain, 0.1), rain)
         key = f"{when:%d%H}"
-        JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k.png"))
+        JOBS.append(POOL.submit(kma_render, rain, (d["PTY"] == 3).astype("float32"), f"{folder}/{key}_k"))
         u, v = np.nan_to_num(kma_sample(d["UUU"], wx, wy)), np.nan_to_num(kma_sample(d["VVV"], wx, wy))
         with open(f"{folder}/{key}_wind.json", "w") as f:
             json.dump({"lat0": s, "lon0": w, "step": 0.25, "u": np.round(u, 1).tolist(), "v": np.round(v, 1).tolist()},
@@ -412,7 +414,7 @@ def main():
     if "ecmwf" not in models:   # 실패하면 이전 화면을 그대로 둠
         raise SystemExit("ECMWF 지도를 만들지 못했습니다")
     with open(f"{OUT}/data/meta.json", "w", encoding="utf-8") as f:
-        json.dump({"made": int(NOW.timestamp() * 1000), "cities": CITIES, "models": models},
+        json.dump({"look": 2, "made": int(NOW.timestamp() * 1000), "cities": CITIES, "models": models},
                   f, ensure_ascii=False)
 
 
