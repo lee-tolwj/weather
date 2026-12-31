@@ -871,7 +871,7 @@ async function renderFav(){
     let t = null;
     const lv = await loadLive(f);
     if(lv && lv.km <= 6) t = lv.ta;
-    else{
+    else if(!favSeen(f) && !favGuess(f)){
       try{ const j = await fetchJson("https://api.open-meteo.com/v1/forecast?latitude="+f.lat+"&longitude="+f.lon+"&current=temperature_2m&timezone=Asia%2FSeoul", 8000); t = j.current.temperature_2m; }catch(e){}
     }
     if(t != null) favTemp[ptKey(f)] = Math.round(t) + "°";
@@ -890,7 +890,7 @@ async function fetchLive(list){
     try{
       const r = await fetchJson(WORKER+"?ids="+known.map(s => s.stn).join(","), 10000);
       if(Array.isArray(r) && r.every(Boolean)) return r.map((v,i) => ({...v, name:known[i].name, km:known[i].km}));
-    }catch(e){}
+    }catch(e){ if(!/400/.test(e.message)) throw e; }   // 기상청이 멈춘 때는 같은 곳에 또 묻지 않음
   }
   const r = await fetchJson(WORKER+"?pts="+list.map(ptKey).join(";"), 12000);
   if(!Array.isArray(r)) throw new Error("no data");
@@ -969,8 +969,8 @@ async function loadWeather(){
     loadLive(p).then(j => {
       S.liveDone = true; if(j) S.liveNew = true;
       put("live", j);
-      // 관측값을 못 받았으면 창이 열려 있는 동안 두 번 더 받아봄
-      if(!j) for(const s of [18,40]) setTimeout(async () => {
+      // 관측값을 못 받았으면 창이 열려 있는 동안 세 번 더 받아봄
+      if(!j) for(const s of [18,40,75]) setTimeout(async () => {
         if(id !== wxRequest || $("wx").hidden || S.liveNew) return;
         const r = await loadLive(p);
         if(r){ S.liveNew = true; put("live", r); renderFav(); }
@@ -994,7 +994,11 @@ function renderWeather({kma, ec, off, live, liveNew, liveDone, wx, air, offDone,
     const nt = off && off.nowTime ? Date.UTC(+off.nowTime.slice(0,4), +off.nowTime.slice(4,6)-1, +off.nowTime.slice(6,8), +off.nowTime.slice(8,10)) - 9*HOUR : 0;
     const fresh = Date.now() - nt < 2.5*HOUR;
     const lv = live && live.km <= 6 ? live : null;   // 6km 이내 관측소만 사용
-    const oNow = lv ? lv.ta : (off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null);
+    // 실시간 관측이 없으면 다른 서버에서 오는 매시 실황(기온·습도·바람)을 대신 씀
+    const hb = wx?.now?.base, hAt = hb ? Date.UTC(+hb.slice(0,4), +hb.slice(4,6)-1, +hb.slice(6,8), +hb.slice(8,10)) - 9*HOUR : 0;
+    const num1 = v => v != null && +v > -90 ? +v : null;
+    const hr1 = !lv && Date.now() - hAt < 2*HOUR && num1(wx.now.T1H) != null ? {ta:num1(wx.now.T1H), hm:num1(wx.now.REH), ws:num1(wx.now.WSD), h:+hb.slice(8,10)} : null;
+    const oNow = lv ? lv.ta : hr1 ? hr1.ta : (off && fresh && off.now && off.now.T1H != null ? +off.now.T1H : null);
     if(!base){ if(done) throw new Error("no data"); return; }
     const hv = (d,key,t) => { const k = d && d.hourly[key] ? d.hourly.time.indexOf(t) : -1; return k < 0 ? null : d.hourly[key][k]; };
     const dv = (d,key,t) => { const k = d && d.daily[key] ? d.daily.time.indexOf(t) : -1; return k < 0 ? null : d.daily[key][k]; };
@@ -1005,8 +1009,8 @@ function renderWeather({kma, ec, off, live, liveNew, liveDone, wx, air, offDone,
     const oH = t => off && off.hourly[t] && off.hourly[t].TMP != null ? +off.hourly[t].TMP : null;
     const kT = (t) => wxDeg(t === nowH && oNow != null ? oNow : first(oH(t), hv(kma,"temperature_2m",t))), eT = (t) => wxDeg(hv(ec,"temperature_2m",t));
     const code = t => first(hv(kma,"weather_code",t), hv(ec,"weather_code",t)), day = t => first(hv(kma,"is_day",t), hv(ec,"is_day",t));
-    const humi = first(lv && lv.hm, hv(kma,"relative_humidity_2m",nowH), hv(ec,"relative_humidity_2m",nowH));
-    const wind = first(lv && lv.ws, hv(kma,"wind_speed_10m",nowH), hv(ec,"wind_speed_10m",nowH));
+    const humi = first(lv && lv.hm, hr1 && hr1.hm, hv(kma,"relative_humidity_2m",nowH), hv(ec,"relative_humidity_2m",nowH));
+    const wind = first(lv && lv.ws, hr1 && hr1.ws, hv(kma,"wind_speed_10m",nowH), hv(ec,"wind_speed_10m",nowH));
     const range = (d,t) => {
       let lo = null, hi = null;
       if(d === kma && off){
@@ -1064,7 +1068,7 @@ function renderWeather({kma, ec, off, live, liveNew, liveDone, wx, air, offDone,
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${bigIcon}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kT(nowH)}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
-        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}${liveNew || liveDone ? "" : " · 새 값 받는 중"}</small><br>` : liveDone ? "" : "<small>실시간 관측 받는 중...</small><br>"}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
+        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}${liveNew || liveDone ? "" : " · 새 값 받는 중"}</small><br>` : hr1 ? `<small>기상청 ${hr1.h}시 실황 · ${liveDone ? "실시간 관측이 늦어지고 있어요" : "실시간 관측 받는 중"}</small><br>` : liveDone ? "" : "<small>실시간 관측 받는 중...</small><br>"}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${tip ? `<div class="wxTip">${tip}</div>` : ""}
       ${off ? "" : `<div class="wxWait">${offDone ? "기상청 서버가 응답하지 않아 예보를 못 받았어요. 잠시 뒤 다시 열어주세요." : "기상청 예보를 받는 중..."}</div>`}
