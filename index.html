@@ -119,6 +119,9 @@
     height:calc(80px * var(--fs,1.45));font-size:calc(12px * var(--fs,1.45));white-space:nowrap;overflow:hidden}
   #info b{display:block;font-size:calc(23px * var(--fs,1.45));font-weight:500;overflow:hidden;text-overflow:ellipsis}
   #info span{display:block;color:#d3d6d9;overflow:hidden;text-overflow:ellipsis}
+  #info em{font-style:normal;font-weight:600}
+  .wxFeel{display:block;color:#9aa6c4;font-size:.78em;line-height:1.25;margin:0 0 5px}
+  @media (max-width:520px){ #info{height:calc(96px * var(--fs,1.45))} #info span{white-space:normal} }   /* 접은 화면에서는 두 줄로 */
   #info span.warn{color:#ffd27a}
   #top{position:static;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding:6px 10px 9px}
   #top::-webkit-scrollbar{display:none}
@@ -378,7 +381,7 @@ function showKmaSpot(){
   const gap = Math.round((shownTime() - kmaFrame().t)/HOUR);
   const note = gap > 0 ? `<span class="warn">이 시간 자료가 없어 ${gap}시간 전 값이에요</span>` : "";
   $("info").innerHTML = `<b>${sky} · ${amount}</b>`
-    + `<span>기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")} · 바람 ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1," m/s")}</span>`
+    + `<span>기온 ${num(val("t"),0,"°")} · 습도 ${num(val("h",1),0,"%")}${say(HUMI_WORD,val("h",1))} · ${DIR[Math.round(deg/45)%8]}풍 ${num(Math.hypot(u,v),1,"m/s")}${say(WIND_WORD,Math.hypot(u,v))}</span>`
     + (note || "<span>" + (weak && val("r3") === 0 && val("s3") === 0 ? "양이 거의 없는 약한 눈비" : `3시간 합계 비 ${num(val("r3"),1," mm")} · 눈 ${num(val("s3"),1," cm")}`) + ` · ${c.lat.toFixed(2)}, ${wrapLon(c.lng).toFixed(2)}</span>`);
 }
 // 2.5도 격자(북위 90도, 서경 180도부터)에서 바람 값 읽기
@@ -410,6 +413,13 @@ const spots = {};
 const FRESH = 30*60*1000;   // 지점 정보를 다시 받기까지의 시간
 const DIR = ["북","북동","동","남동","남","남서","서","북서"];
 const num = (v,d,unit) => v == null ? "-" : v.toFixed(d) + unit;
+// 숫자를 쉬운 말과 색으로: [이 값 미만, 말, 색, 느낌]
+const WIND_WORD = [[0.5,"거의 없음","#9aa0a6","연기가 똑바로 올라가요"],[4,"약함","#35c46a","나뭇잎이 살랑거려요"],[9,"약간 강함","#ffd23f","머리카락이 날리고 나뭇가지가 흔들려요"],
+  [14,"강함","#ff9f1c","우산 쓰기 힘들어요"],[999,"매우 강함","#ef3b3b","걷기 힘들고 간판·화분이 떨어질 수 있어요"]];
+const HUMI_WORD = [[30,"매우 건조","#ff9f1c","목·피부가 마르고 불이 나기 쉬워요"],[40,"건조","#ffd23f","입술과 손이 마르기 쉬워요"],[60,"적당","#35c46a","지내기 편해요"],
+  [80,"습함","#5bb8ff","빨래가 천천히 말라요"],[999,"매우 습함","#6ea2ff","빨래가 잘 안 말라요"]];
+const wordOf = (table, v) => v == null ? null : table.find(w => v < w[0]);
+const say = (table, v) => { const w = wordOf(table, v); return w ? ` <em style="color:${w[2]}">${w[1]}</em>` : ""; };
 // 지도 이미지의 + 위치 색을 읽어 mm/h 값으로 바꿈
 function showSpot(){
   if(!meta) return;
@@ -422,7 +432,7 @@ function showSpot(){
   const sky = c >= 95 ? "⛈️ 뇌우" : h.snowfall[i] > 0 ? "❄️ 눈" : h.precipitation[i] >= 0.1 ? "🌧️ 비" : c >= 45 && c <= 48 ? "🌫️ 안개" : c === 3 ? "☁️ 흐림" : c >= 1 ? "🌤️ 구름 조금" : c === 0 ? "☀️ 맑음" : "🌂 비 없음";
   const snowing = h.snowfall[i] > 0;
   $("info").innerHTML = `<b>${sky} · ${snowing ? num(h.snowfall[i],1," cm/h") : num(h.precipitation[i],1," mm/h")}</b>`
-    + `<span>기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")} · 바람 ${deg == null ? "-" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1," m/s")}</span>`
+    + `<span>기온 ${num(h.temperature_2m[i],1,"°")} · 습도 ${num(h.relative_humidity_2m[i],0,"%")}${say(HUMI_WORD,h.relative_humidity_2m[i])} · ${deg == null ? "바람" : DIR[Math.round(deg/45)%8]+"풍"} ${num(h.wind_speed_10m[i],1,"m/s")}${say(WIND_WORD,h.wind_speed_10m[i])}</span>`
     + `<span>3시간 합계 ${i >= 2 ? num(h.precipitation[i]+h.precipitation[i-1]+h.precipitation[i-2],1," mm") : "-"} · ${s.lat}, ${s.lon}</span>`;
 }
 async function loadSpot(){
@@ -872,6 +882,11 @@ function wxIcon(code, day){
   return day ? "☀️" : "🌙";
 }
 const wxDeg = v => v == null ? "-" : Math.round(v)+"°";
+// "● 80% 매우 습함" 과 그 아래 작은 설명
+function meter(table, v, text){
+  const w = wordOf(table, v);
+  return w ? `<i style="background:${w[2]}"></i>${text} <strong>${w[1]}</strong><small class="wxFeel">${w[3]}</small>` : text+"<br>";
+}
 function dust(v, limits){
   if(v == null) return "-";
   const n = limits.filter(x => v > x).length;
@@ -1177,7 +1192,9 @@ function renderWeather({kma, ec, off, live, liveNew, liveDone, wx, air, offDone,
     $("wxBody").innerHTML = `<div id="wxNow"><span class="wxBig">${bigIcon}</span><div>
         <div class="wxTemps"><span><small>${kName}</small><b>${kT(nowH)}</b></span><span><small>ECMWF</small><b class="wxEb">${ec ? eT(nowH) : "-"}</b></span></div>
         <small>오늘 ${kName} ${range(kma,today)} · <span class="wxE">ECMWF ${range(ec,today)}</span></small><br>
-        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}${liveNew || liveDone ? "" : " · 새 값 받는 중"}</small><br>` : hr1 ? `<small>기상청 ${hr1.h}시 실황 · ${liveDone ? "실시간 관측이 늦어지고 있어요" : "실시간 관측 받는 중"}</small><br>` : liveDone ? "" : "<small>실시간 관측 받는 중...</small><br>"}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}° · ` : ""}습도 ${humi == null ? "-" : Math.round(humi)+"%"} · 바람 ${wind == null ? "-" : wind.toFixed(1)+" m/s"}<br>
+        ${lv ? `<small>실시간 관측 ${lv.time.slice(8,10)}:${lv.time.slice(10,12)} (${lv.name} 관측소 ${lv.km}km)${lv.rn60 > 0 ? " · 1시간 강수 "+lv.rn60+"mm" : ""}${liveNew || liveDone ? "" : " · 새 값 받는 중"}</small><br>` : hr1 ? `<small>기상청 ${hr1.h}시 실황 · ${liveDone ? "실시간 관측이 늦어지고 있어요" : "실시간 관측 받는 중"}</small><br>` : liveDone ? "" : "<small>실시간 관측 받는 중...</small><br>"}${fl != null && Math.abs(fl - T0) >= 1 ? `체감 ${Math.round(fl)}°<br>` : ""}
+        습도 ${meter(HUMI_WORD, humi, humi == null ? "-" : Math.round(humi)+"%")}
+        바람 ${meter(WIND_WORD, wind, wind == null ? "-" : wind.toFixed(1)+" m/s")}
         미세 ${dust(air?.current.pm10,[30,80,150])}　초미세 ${dust(air?.current.pm2_5,[15,35,75])}</div></div>
       ${tip ? `<div class="wxTip">${tip}</div>` : ""}
       ${off ? "" : `<div class="wxWait">${offDone ? "기상청 서버가 응답하지 않아 예보를 못 받았어요. 잠시 뒤 다시 열어주세요." : "기상청 예보를 받는 중..."}</div>`}
